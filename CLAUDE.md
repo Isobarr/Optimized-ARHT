@@ -23,6 +23,15 @@
 
 ## Releases
 
-Releases and their `v<version>` tags are created by the user on GitHub (Releases → Draft a new
-release), with the version branch as the target and the version's zip attached. Claude sessions
-here cannot create releases, push tags or delete branches.
+A release has a `v<version>` tag, targets the version branch and has the version's zip attached.
+
+- On the user's PC, `gh` is logged in with `repo` access, so a local Claude session creates the release
+  when the user asks for one:
+
+  ```sh
+  gh release create v2.3.0 -R catbelowakeyboard/Optimized-ARHT --target 2.3.0 \
+    --title "OARHT 2.3.0" --notes-file "<notes.md>" "D:/OARHT 2.3.0.zip"
+  ```
+
+- Cloud Claude sessions have no GitHub login: they cannot create releases, push tags or delete
+  branches, so there the user creates the release on GitHub (Releases → Draft a new release).
