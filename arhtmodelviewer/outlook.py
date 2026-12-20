@@ -310,10 +310,12 @@ class Outlook:
         def poly(p):
             return [[round(float(x) / KM, 2), round(float(y) / KM, 2)] for x, y in p]
         return {"watches": [{"id": w["id"], "kind": w["kind"], "name": NAMES[w["kind"]], "short": SHORT[w["kind"]], "t0": w["t0"], "t1": w["t1"],
+                             "manual": bool(w.get("manual")), "event": w.get("event"),
                              "active": w["active"], "poly": poly(w["poly"]), "probs": w["probs"], "cats": {k: cat(v) for k, v in w["probs"].items()},
                              "mcd": w["mcd"], "rings": [[[[round(float(x) / KM, 1), round(float(y) / KM, 1)] for x, y in r] for r in c] for c in w["rings"]]}
                             for w in self.watches],
-                "mcds": [{"id": m["id"], "kind": m["kind"], "name": FAM if m["kind"] == "FAM" else NAMES[m["kind"]], "why": m.get("why"), "t0": m["t0"], "t1": m["t1"], "active": m["active"],
+                "mcds": [{"id": m["id"], "kind": m["kind"], "name": m.get("name") or (FAM if m["kind"] == "FAM" else NAMES[m["kind"]]), "why": m.get("why"),
+                          "t0": m["t0"], "t1": m["t1"], "active": m["active"], "manual": bool(m.get("manual")),
                           "poly": poly(m["poly"]), "wp": m["wp"], "ended": m["ended"], "watch": m["watch"]} for m in self.mcds]}
 
     def get(self, product: str, pid: int):
@@ -323,6 +325,8 @@ class Outlook:
         p = self.get(product, pid)
         if p is None:
             return None
+        if p.get("text"):                                            # issued by hand (warngen.py): as issued
+            return p["text"]
         return self.mcd_text(p) if product == "mcd" else self.watch_text(p)
 
     # ------------------------------------------------------------------ the clock and the places

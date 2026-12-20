@@ -34,7 +34,8 @@ const LEGEND_RANGE = {
 const S = {
   defaults: null, setup: null, snd: null, run: null, frames: [], frameIdx: -1, live: true,
   product: 'cref', radar: null, sites: [], cities: [], palettes: [], palCache: {}, paletteChoices: {},
-  warnColors: { SPS: '#ffe4b5', SVR: '#ffff00', TOR: '#ff0000', TORR: '#ff00ff', TORP: '#a020f0', TORE: '#ffffff' },   // until /api/warning_colors answers
+  warnColors: { SPS: '#ffe4b5', SVR: '#ffff00', TOR: '#ff0000', TORR: '#ff00ff', TORP: '#a020f0', TORE: '#ffffff',
+    SVRC: '#ffc800', SVRD: '#ff8c00', FFW: '#8b0000', FFWE: '#ff1493' },   // until /api/warning_colors answers
   tool: 'pan', soundingFiles: [], lastFrameCount: -1, playing: false, mapKey: '',
   hover: null, rasterInfo: null, ppiInfo: null, fetching: false, frameAgain: false,
 };
@@ -48,9 +49,9 @@ async function boot() {
   map.onHover = onHover;
   map.onDragRect = onZoneDrawn;
   map.onDragPath = onBrushPainted;
-  map.onDblClick = () => { if (S.tool === 'front') Fronts.finish(); else if (S.tool === 'domshape') finishDomainShape(); };
-  map.onPress = (x, y, e) => S.tool === 'pan' ? Fronts.press(x, y, e) : S.tool === 'move' ? moveGrab(x, y) : null;  // drag the L
-  map.grabbable = (x, y) => (S.tool === 'pan' && !!Fronts.lowAt(x, y)) || (S.tool === 'move' && !!moveHit(x, y));
+  map.onDblClick = (x, y) => { if (S.tool === 'front') Fronts.finish(); else if (S.tool === 'domshape') finishDomainShape(); else Warngen.dblClick(x, y); };
+  map.onPress = (x, y, e) => S.tool === 'pan' ? Fronts.press(x, y, e) : S.tool === 'move' ? moveGrab(x, y) : S.tool === 'wgedit' ? Warngen.press(x, y) : null;  // drag the L
+  map.grabbable = (x, y) => (S.tool === 'pan' && !!Fronts.lowAt(x, y)) || (S.tool === 'move' && !!moveHit(x, y)) || Warngen.grabbable(x, y);
   bindUI();
   bindTouch();
   await applyRole();
@@ -451,7 +452,7 @@ function renderGridNow() {
 // visible first, done() hides it after); at once with reduced motion or no Web Animations
 function slide(el, open, show, done) {
   if (open) show();
-  const still = !el.animate || matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const still = !el.animate || matchMedia('(prefers-reduced-motion: reduce)').matches || document.documentElement.getAttribute('data-motion') === 'reduce';
   if (el._slide) { el._slide.onfinish = null; el._slide.cancel(); }
   if (still) { if (!open && done) done(); return; }
   const h = el.scrollHeight, cs = getComputedStyle(el), pt = cs.paddingTop, pb = cs.paddingBottom;
@@ -837,6 +838,8 @@ async function reloadMap() {
   ]);
   S.sites = sites; S.cities = cities;
   map.setLines(lines);
+  map.fetchCounties = (b, tol) => getJSON(`/api/map/counties?lat0=${lat0}&lon0=${lon0}&x0=${b[0].toFixed(1)}&y0=${b[1].toFixed(1)}` +
+    `&x1=${b[2].toFixed(1)}&y1=${b[3].toFixed(1)}&tol=${tol.toFixed(3)}`);
   if (!S.centered) { map.center(0, 0, 1.6); S.centered = true; }
 }
 
@@ -947,6 +950,7 @@ async function poll() {
   S.run = st;
   Syn.onPoll(st);
   Survey.onPoll(st);
+  Warngen.onPoll(st);
   if (reportOpen !== null) reportCard(reportOpen);      // the open tornado report card follows its tornado
   reportPhotos();
   if (firstAdopt) {
@@ -1624,6 +1628,8 @@ function drawOverlay(g, m) {
   REPORT_HIT = [];
   if (run && !S.detached && S.live) { drawStormReports(g, m, run.storm_reports); drawTornadoReports(g, m, run.tornado_reports); }   // chasers' reports
   if (run && !S.detached) drawProducts(g, m, run);              // watches and mesoscale discussions
+  if (run && !S.detached && $('showWarnings').checked) Warngen.drawProducts(g, m, run.wg_products);   // WarnGen's flood watches, outlooks
+  Warngen.draw(g, m);                                            // the WarnGen draft being drawn
   // radars, storm starts and zones: the run's while it runs, else the setup's (what the next run gets)
   const live = runActive() ? run : null;
   const radars = live ? live.radars : S.setup.radars.map(r => {
@@ -1898,7 +1904,7 @@ function drawTornadoReports(g, m, list) {
   }
   g.restore();
 }
-// ------------------------------------------------------------------ watches and mesoscale discussions (outlook.py), and the warning generator
+// ------------------------------------------------------------------ watches and mesoscale discussions (outlook.py)
 const WATCH_COL = { TOR: '#ff3030', PDS_TOR: '#ff00c8', SVR: '#40aaff', MCD: '#e8c36a', FAM: '#ff0050' };
 const pcol = (key, p) => WATCH_COL[key === 'mcd' ? (p.kind === 'FAM' ? 'FAM' : 'MCD') : p.kind];
 function drawProducts(g, m, run) {
@@ -1916,10 +1922,6 @@ function drawProducts(g, m, run) {
     g.fillStyle = 'rgba(8,10,14,.85)'; g.fillRect(cx - w / 2, cy - 9, w, 18); g.fillStyle = col; g.fillText(t, cx - w / 2 + 5, cy + 4);
     REPORT_HIT.push({ x: cx, y: cy, prod: { key, p } });
   }
-  if (WG.poly.length) {                                        // the warning being drawn: a small box at every click
-    g.strokeStyle = g.fillStyle = '#fff'; g.lineWidth = 2; g.setLineDash([6, 4]); path(WG.poly); g.stroke(); g.setLineDash([]);
-    for (const [x, y] of WG.poly) { const [px, py] = m.toScreen(x, y); g.fillRect(px - 4, py - 4, 8, 8); }
-  }
   g.restore();
 }
 async function productCard({ key, p }) {
@@ -1929,33 +1931,6 @@ async function productCard({ key, p }) {
     (key === 'watch' ? `<table class="rpt-meta">${rows.map(([k, l]) => `<tr><td>${l}</td><td><b>${p.probs[k]}%</b></td><td>${p.cats[k]}</td></tr>`).join('')}</table>`
       : p.why ? `<div class="rpt-desc">Why: ${p.why.map(esc).join('<br>')}</div>` : `<div class="rpt-desc">Probability of watch issuance: ${p.wp}%</div>`) + '<pre class="rpt-pre">…</pre>');
   try { $('rptCard').querySelector('pre').textContent = (await (await api(`/api/products/text?kind=${key}&id=${p.id}`)).json()).text; } catch (e) { /* no text */ }
-}
-const WG = { poly: [], timer: 0 };
-const WG_TYPES = { TOR: ['Tornado Warning', 'TOR', []], TORR: ['Tornado Warning (observed)', 'TOR', ['observed']], TORP: ['PDS Tornado Warning', 'TOR', ['observed', 'PDS']],
-  TORE: ['Tornado Emergency', 'TOR', ['observed', 'PDS', 'emergency']], SVR: ['Severe Thunderstorm Warning', 'SVR', []], SVRC: ['SVR (considerable)', 'SVR', ['considerable']],
-  SVRD: ['SVR (destructive)', 'SVR', ['destructive']], SPS: ['Special Weather Statement', 'SPS', []] };
-function warnGen(on) {                                         // the warning generator: pick the type, click the corners, Enter issues
-  const c = $('warnGen');
-  if (c || on === false) { c && c.remove(); clearInterval(WG.timer); WG.poly = []; map.redraw(); return; }
-  const d = document.createElement('div'); d.id = 'warnGen'; d.className = 'rpt-card'; d.style.cssText = 'left:12px;right:auto';
-  d.innerHTML = `<div class="cyc-head"><b>Warning generator</b><button class="cyc-x" title="Close">✕</button></div>
-    <select id="wgType">${Object.entries(WG_TYPES).map(([k, v]) => `<option value="${k}">${v[0]}</option>`).join('')}</select>
-    <label>valid <input id="wgMin" type="number" value="30" min="5" max="240" style="width:52px"> min</label>
-    <div class="rpt-meta">Click the corners on the map · Enter issues · Esc clears</div><div id="wgList"></div>`;
-  document.body.appendChild(d); d.querySelector('.cyc-x').onclick = () => warnGen(false);
-  wgList(); WG.timer = setInterval(wgList, 1500);                 // only while the panel is open
-}
-document.addEventListener('keydown', async e => {
-  if (!$('warnGen') || !['Enter', 'Escape'].includes(e.key)) return;
-  if (e.key === 'Escape') { WG.poly = []; map.redraw(); return; }
-  if (WG.poly.length < 3) return;
-  const [, kind, tags] = WG_TYPES[$('wgType').value];
-  try { await api('/api/warnings/issue', { kind, tags, minutes: +$('wgMin').value, poly: WG.poly }); WG.poly = []; map.redraw(); } catch (err) { alert('Warning: ' + err.message); }
-});
-function wgList() {                                           // the warnings issued by hand, to cancel
-  const l = $('wgList'); if (!l) return;
-  l.innerHTML = (S.run && S.run.warnings || []).filter(w => w.manual && w.active).map(w => `${w.code} #${w.id} <button data-id="${w.id}">Cancel</button>`).join('<br>');
-  l.querySelectorAll('button').forEach(b => b.onclick = () => api('/api/warnings/cancel', { id: +b.dataset.id }));
 }
 // the report under a click on the map (world km), or null
 function reportAt(x, y) {
@@ -2132,7 +2107,7 @@ function setTool(t) {
   if (S.tool !== 'domshape') S.shapeDraft = null;
   for (const [id, name] of [['toolStorm', 'storm'], ['toolZone', 'zone'], ['toolRadar', 'radar'], ['pickCenter', 'center'],
                             ['toolFront', 'front'], ['toolFire', 'fire'], ['toolBrush', 'brush'], ['ndSend', 'nudger'],
-                            ['synSndTool', 'synsnd'], ['synDomainTool', 'fire'], ['toolLow', 'tclow'], ['toolVolume', 'volume'], ['toolTornado', 'tornado'], ['toolColdBrush', 'coldbrush'], ['toolInflowBrush', 'inflowbrush'], ['toolMove', 'move'], ['toolDow', 'dow'], ['toolPocket', 'pocket'], ['toolDomShape', 'domshape']]) {
+                            ['synSndTool', 'synsnd'], ['synDomainTool', 'fire'], ['toolLow', 'tclow'], ['toolVolume', 'volume'], ['toolTornado', 'tornado'], ['toolColdBrush', 'coldbrush'], ['toolInflowBrush', 'inflowbrush'], ['toolMove', 'move'], ['toolDow', 'dow'], ['toolPocket', 'pocket'], ['toolDomShape', 'domshape'], ['wgModeVertex', 'wgvertex'], ['wgModeFree', 'wgfree'], ['wgModeEdit', 'wgedit'], ['wgPickStorm', 'wgstorm']]) {
     $(id).classList.toggle('on', S.tool === name);
   }
   $('cpPanel').classList.toggle('hidden', S.tool !== 'coldbrush');     // a brush's settings while it is in use
@@ -2153,14 +2128,15 @@ function setTool(t) {
     coldbrush: 'Hold the mouse and paint (or click a spot): the air under the stroke is cooled as set in the map bar. Press ❄ Cold pool brush again to put it away',
     inflowbrush: 'Hold the mouse and paint from where the air comes toward the storm (or click a spot): the low-level air under the stroke is warmed, moistened and pushed along it as set in the map bar. Press 🌬 Inflow brush again to put it away',
     pocket: 'Click the map: the sounding picked in the Atmosphere tab becomes a pocket there',
-    domshape: 'Click the corners of the domain\'s outline — double-click or Enter to finish, Esc to cancel' };
+    domshape: 'Click the corners of the domain\'s outline — double-click or Enter to finish, Esc to cancel', ...Warngen.TOOL_HINTS };
   $('toolhint').textContent = touchWords(hints[S.tool] || '');
-  if (S.tool !== 'pan') showPanel(false);                  // a phone: the map, to use the tool on
+  if (S.tool !== 'pan' && S.tool !== 'wgedit') showPanel(false);   // a phone: the map, to use the tool on
   $('toolhint').classList.toggle('hidden', S.tool === 'pan');
   map.redraw();
 }
 
 async function onMapClick(x, y) {
+  if (S.tool.startsWith('wg') && await Warngen.click(x, y)) return;          // WarnGen's drawing tools
   if (S.tool === 'front') { Fronts.addPoint(x, y); return; }
   if (S.tool === 'tclow') { try { await Trop.place(x, y); } catch (e) { alert('Surface low: ' + e.message); } return; }
   if (S.tool === 'pan') {
@@ -2168,7 +2144,10 @@ async function onMapClick(x, y) {
     if (rep) { if (rep.trk) trackCard(rep.trk); else if (rep.prod) productCard(rep.prod); else if (rep.storm) stormCard(rep.storm); else { reportKey = ''; reportCard(rep.tid); } return; }
     const st = Metar.hit(x, y);
     if (st) { Metar.card(st.icao); return; }
-    Trop.card(Trop.hit(x, y));
+    const cyc = Trop.hit(x, y);
+    const warn = !cyc && $('showWarnings').checked && !S.detached ? Warngen.warningAt(x, y) : null;
+    if (warn) { Warngen.showWarning(warn); return; }                   // a warning: its details in the WarnGen tab
+    Trop.card(cyc);
     return;
   }
   if (S.tool === 'synsnd') { Syn.soundingAt(x, y); return; }
@@ -2252,15 +2231,15 @@ async function onZoneDrawn(x0, y0, x1, y1) {
 }
 
 // each warning code's colour (S.warnColors: warnings_auto.colors, the Radar tab's pickers), line width and casing
-const WARN_STYLE = { SPS: ['SPS', 2, 1], SVR: ['SVR', 2, 1], SVRC: ['SVR', 3, 2], SVRD: ['SVR', 3, 3],
-  TOR: ['TOR', 2, 1], TORR: ['TORR', 3, 2], TORP: ['TORP', 3, 3], TORE: ['TORE', 4, 3] };
-const WARN_COLOR_KINDS = [['SPS', 'Special weather statement'], ['SVR', 'Severe thunderstorm'],
-  ['TOR', 'Tornado (radar indicated)'], ['TORR', 'Tornado (observed)'], ['TORP', 'Tornado (PDS)'],
-  ['TORE', 'Tornado emergency']];
+const WARN_STYLE = { SPS: ['SPS', 2, 1], SVR: ['SVR', 2, 1], SVRC: ['SVRC', 3, 2], SVRD: ['SVRD', 3, 3],
+  TOR: ['TOR', 2, 1], TORR: ['TORR', 3, 2], TORP: ['TORP', 3, 3], TORE: ['TORE', 4, 3], FFW: ['FFW', 2, 1], FFWC: ['FFW', 3, 2], FFWE: ['FFWE', 3, 3] };
+const WARN_COLOR_KINDS = [['SPS', 'Special weather statement'], ['SVR', 'Severe thunderstorm'], ['SVRC', 'Severe thunderstorm (considerable)'],
+  ['SVRD', 'Severe thunderstorm (destructive)'], ['TOR', 'Tornado (radar indicated)'], ['TORR', 'Tornado (observed)'], ['TORP', 'Tornado (PDS)'],
+  ['TORE', 'Tornado emergency'], ['FFW', 'Flash flood'], ['FFWE', 'Flash flood emergency']];
 const hexColor = c => '#' + c.map(v => v.toString(16).padStart(2, '0')).join('');
 
 function applyWarnColors(d) {
-  for (const [k] of WARN_COLOR_KINDS) S.warnColors[k] = hexColor(d.colors[k]);
+  for (const [k] of WARN_COLOR_KINDS) if (d.colors[k]) S.warnColors[k] = hexColor(d.colors[k]);   // a missing one keeps its default
   setHTML('warnColors', WARN_COLOR_KINDS.map(([k, l]) =>
     `<label>${l} <input type="color" data-warn="${k}" value="${S.warnColors[k]}"></label>`).join(''));
   map.redraw();
@@ -2272,23 +2251,31 @@ async function saveWarnColors(body) {
 }
 
 function drawWarnings(g, m, list) {
-  const order = { SPS: 0, SVR: 1, TOR: 2 };
-  for (const w of list.filter(w => w.active).sort((a, b) => order[a.kind] - order[b.kind])) {
-    const [kind, wd, cs] = WARN_STYLE[w.code] || WARN_STYLE.SVR, col = S.warnColors[kind];
+  const order = { FFW: 0, SPS: 1, SVR: 2, TOR: 3 }, look = Warngen.style();       // WarnGen's Map display settings
+  const on = list.filter(w => w.active).sort((a, b) => order[a.kind] - order[b.kind]);
+  for (const w of on) {
+    const [kind, wd0, cs0] = WARN_STYLE[w.code] || WARN_STYLE.SVR, col = S.warnColors[kind] || '#fff';
+    const wd = wd0 * look.thick, cs = cs0 * look.thick;
     const pts = w.poly.map(([x, y]) => m.toScreen(x, y));
     g.save(); g.lineJoin = 'round';
+    if (look.fill > 0) {
+      g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath();
+      g.globalAlpha = look.fill; g.fillStyle = col; g.fill(); g.globalAlpha = 1;
+    }
     for (const [c, lw] of [['#000', wd + 2 * cs], [col, wd]]) {
       g.strokeStyle = c; g.lineWidth = lw; g.beginPath();
       pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath(); g.stroke();
     }
     g.restore();
   }
+  Warngen.drawLabels(g, m, on);
 }
 
 // hodograph brush strokes (boundaries.WindBrush): world-metre paths with their wind change
 function brushList() { return (S.setup.wind_brushes = S.setup.wind_brushes || []); }
 
 async function onBrushPainted(path) {
+  if (S.tool === 'wgfree') { Warngen.freehand(path); return; }
   if (S.tool === 'coldbrush') { await sendColdBrush(path); return; }
   if (S.tool === 'inflowbrush') { await sendInflowBrush(path); return; }
   brushList().push({ points: path.map(([x, y]) => [x * 1000, y * 1000]), radius: +$('brSize').value * 1000,
@@ -2487,6 +2474,7 @@ function showFireNote() {
 
 function onHover(x, y) {
   if (S.tool === 'front') Fronts.hover(x, y);
+  Warngen.hover(x, y);
   let txt = `x ${x.toFixed(1)}  y ${y.toFixed(1)} km`;
   if (map.proj) { const [lat, lon] = map.inv(x, y); txt += `\n${lat.toFixed(3)}°, ${lon.toFixed(3)}°`; }
   const v = valueAt(x, y);
@@ -2645,6 +2633,56 @@ function applyTheme(dark, remember = true) {
   if (b) { b.textContent = dark ? '\u2600' : '\u263e'; b.title = dark ? 'Light mode' : 'Dark mode'; }
   if (remember) try { localStorage.setItem('arht-theme', dark ? 'dark' : 'light'); } catch (e) { /* private window */ }
   if (typeof map !== 'undefined' && map && map.redraw) map.redraw();
+  showThemeChoice();
+}
+
+// The Themes tab: light / dark / the device's, an accent colour over either theme's own, less motion.  Kept in
+// this browser; index.html's first script puts them on before the page paints.
+const ACCENTS = [['default', 'Default', null], ['indigo', 'Indigo', ['#6366f1', '#4f46e5', '99, 102, 241']],
+  ['violet', 'Violet', ['#8b5cf6', '#7c3aed', '139, 92, 246']], ['rose', 'Rose', ['#f43f5e', '#e11d48', '244, 63, 94']],
+  ['amber', 'Amber', ['#f59e0b', '#d97706', '245, 158, 11']], ['emerald', 'Emerald', ['#10b981', '#059669', '16, 185, 129']],
+  ['teal', 'Teal', ['#14b8a6', '#0d9488', '20, 184, 166']], ['slate', 'Slate', ['#64748b', '#475569', '100, 116, 139']]];
+const ACCENT_VARS = ['--accent', '--accent2', '--accent-soft', '--accent-line'];
+function themeSetting(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
+function showThemeChoice() {
+  const mode = themeSetting('arht-theme') || 'device';
+  document.querySelectorAll('#thMode button').forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
+  const acc = document.documentElement.getAttribute('data-accent') || 'default';
+  document.querySelectorAll('#thAccents button').forEach(b => b.classList.toggle('on', b.dataset.accent === acc));
+}
+function applyAccent(name) {
+  const r = document.documentElement, a = (ACCENTS.find(q => q[0] === name) || ACCENTS[0])[2];
+  for (const k of ACCENT_VARS) r.style.removeProperty(k);
+  r.removeAttribute('data-accent');
+  let saved = null;
+  if (a) {
+    const vars = { '--accent': a[0], '--accent2': a[1], '--accent-soft': `rgba(${a[2]}, .13)`, '--accent-line': `rgba(${a[2]}, .45)` };
+    for (const k in vars) r.style.setProperty(k, vars[k]);
+    r.setAttribute('data-accent', name); saved = JSON.stringify({ name, vars });
+  }
+  try { saved ? localStorage.setItem('arht-accent', saved) : localStorage.removeItem('arht-accent'); } catch (e) { /* private window */ }
+  showThemeChoice();
+  if (typeof map !== 'undefined' && map && map.redraw) map.redraw();
+}
+function bindThemes() {
+  if (!$('thAccents')) return;
+  setHTML('thAccents', ACCENTS.map(([k, l, a]) => `<button type="button" data-accent="${k}" title="${l}">` +
+    `<span class="th-dot${a ? '' : ' th-default'}"${a ? ` style="background:${a[0]}"` : ''}></span>${l}</button>`).join(''));
+  $('thAccents').onclick = e => { const b = e.target.closest('button[data-accent]'); if (b) applyAccent(b.dataset.accent); };
+  $('thMode').onclick = e => {
+    const b = e.target.closest('button[data-mode]'); if (!b) return;
+    if (b.dataset.mode === 'device') {
+      try { localStorage.removeItem('arht-theme'); } catch (err) { /* private window */ }
+      applyTheme(!!(window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches), false);
+    } else applyTheme(b.dataset.mode === 'dark');
+  };
+  $('thMotion').checked = document.documentElement.getAttribute('data-motion') === 'reduce';
+  $('thMotion').onchange = () => {
+    const on = $('thMotion').checked;
+    if (on) document.documentElement.setAttribute('data-motion', 'reduce'); else document.documentElement.removeAttribute('data-motion');
+    try { on ? localStorage.setItem('arht-motion', 'reduce') : localStorage.removeItem('arht-motion'); } catch (e) { /* private window */ }
+  };
+  showThemeChoice();
 }
 
 function followDeviceTheme() {
@@ -2741,6 +2779,7 @@ function bindUI() {
   applyTheme(document.documentElement.getAttribute('data-theme') === 'dark', false);
   followDeviceTheme();
   $('themeToggle').onclick = () => applyTheme(document.documentElement.getAttribute('data-theme') !== 'dark');
+  bindThemes();
   $('libScan').onclick = () => libraryCall('/api/library/scan', $('libScan').textContent.startsWith('Stop') ? { stop: true } : {});
   $('libRefresh').onclick = () => libraryCall('/api/library/refresh', {});
   $('libAdd').onclick = async () => {
@@ -2774,6 +2813,7 @@ function bindUI() {
   document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
     document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('on', x === b));
     document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.id === 'tab-' + b.dataset.tab));
+    Warngen.onTab(b.dataset.tab);
   });
   $('sndSource').onchange = () => {
     const v = $('sndSource').value;
@@ -2787,6 +2827,7 @@ function bindUI() {
   Init.init();
   Metar.init();
   Vol.init();
+  Warngen.init();
   $('saveSetup').onclick = () => Presets.save(false);
   $('resetSetup').onclick = resetSetup;
   makeCollapsible();
@@ -2991,13 +3032,6 @@ function bindUI() {
   $('showWarnings').onchange = () => map.redraw();
   $('showLightning').onchange = () => { if ($('showLightning').checked) fetchLightning(); else map.redraw(); };
   $('showLightningAll').onchange = () => map.redraw();
-  $('toolWarnGen').onclick = warnGen;
-  $('map').addEventListener('click', e => {                          // while the generator is open a click adds a corner
-    if (!$('warnGen')) return;
-    e.stopImmediatePropagation();
-    const r = $('map').getBoundingClientRect();
-    WG.poly.push(map.toWorld(e.clientX - r.left, e.clientY - r.top)); map.redraw();
-  }, true);
   setInterval(fetchLightning, 4000);
   setInterval(() => { if ($('showLightning').checked && lightningFlashing()) map.redraw(); }, 250);       // the flashes fading out
   for (const [id, kind] of REP_SWITCH) {              // the Reports menu: which chasers' reports show

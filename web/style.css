@@ -860,3 +860,90 @@ svg.dial:hover .dial-face { stroke: var(--accent-line); }
 svg.dial.empty .dial-hand { opacity: .18; }
 .dial-val { min-width: 34px; font-size: 12px; color: var(--text); font-variant-numeric: tabular-nums; }
 .rpt-pre { max-height: 220px; overflow: auto; margin: 6px 0 0; font: 11px/1.4 Consolas, monospace; white-space: pre-wrap; }
+
+/* ---------------------------------------------------------------- roomy tabs (WarnGen, Themes): one card per section */
+.tab.roomy .wg-intro { margin: var(--s3) 0 var(--s2); }
+.tab.roomy .wg-banner { margin: var(--s3) 0; padding: var(--s3) var(--s4); border-radius: var(--r); background: rgba(217, 119, 6, .1);
+  border: 1px solid rgba(217, 119, 6, .35); color: var(--warn); font-weight: 500; }
+.tab.roomy .wg-group { display: flex; flex-direction: column; gap: var(--s4); margin: var(--s3) 0 var(--s2); padding: var(--s4);
+  background: var(--panel2); border: 1px solid var(--line); border-radius: var(--r-lg); }
+.tab.roomy .wg-group > .hint { margin: 0; }
+.tab.roomy .wg-field { gap: 6px; }
+.tab.roomy .wg-field > input:not([type=checkbox]):not([type=range]), .tab.roomy .wg-field > select, .tab.roomy .wg-field > textarea { width: 100%; }
+.tab.roomy .wg-field > input[type=range] { width: 100%; }
+.tab.roomy textarea { font-family: var(--font); font-size: 13px; line-height: 1.55; min-height: 44px; }
+.tab.roomy .wg-pair { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s4) var(--s3); }
+.tab.roomy .wg-pair > .wg-for.hidden + * { grid-column: 1 / -1; }
+.tab.roomy .wg-end { justify-content: flex-end; }
+.tab.roomy .wg-sub { margin: var(--s2) 0 0; padding-top: var(--s3); border-top: 1px solid var(--line); font-weight: 600; font-size: 12px; color: var(--text); }
+.tab.roomy .wg-btns { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.tab.roomy .wg-btns > button { flex: 1 1 0; min-width: 88px; }
+.tab.roomy .wg-checks { display: flex; flex-direction: column; gap: var(--s3); }
+.tab.roomy .wg-kv { display: flex; gap: var(--s3); align-items: baseline; justify-content: space-between; font-size: 12px; }
+.tab.roomy .wg-kv > span { color: var(--muted); flex: 0 0 auto; }
+.tab.roomy .wg-kv > b { font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.tab.roomy .wg-kv.wg-wrap { flex-direction: column; gap: 4px; }
+.tab.roomy .wg-kv.wg-wrap > b { text-align: left; font-weight: 500; line-height: 1.5; }
+.tab.roomy .wg-stats { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s3); }
+.tab.roomy .wg-probs { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s3); }
+/* tags: a segmented choice per tag, the switches below, then the badges */
+.tab.roomy #wgTags { display: flex; flex-direction: column; gap: var(--s4); }
+.tab.roomy .wg-taggroup { display: flex; flex-direction: column; gap: 6px; }
+.tab.roomy .wg-taggroup > span { color: var(--muted); font-size: 12px; font-weight: 500; }
+.tab.roomy .wg-seg { display: flex; gap: 0; border: 1px solid var(--line2); border-radius: var(--r); overflow: hidden; }
+.tab.roomy .wg-seg > button { flex: 1 1 0; border: 0; border-radius: 0; border-right: 1px solid var(--line2); background: var(--panel); }
+.tab.roomy .wg-seg > button:last-child { border-right: 0; }
+.tab.roomy .wg-seg > button.on { background: var(--accent-soft); color: var(--accent2); font-weight: 600; }
+.tab.roomy .wg-tagchk.wg-emerg { color: #b4004e; font-weight: 600; }
+.tab.roomy .wg-badges { display: flex; flex-wrap: wrap; gap: var(--s2); min-height: 4px; }
+.tab.roomy .wg-badges:empty { display: none; }
+.wg-badge { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 10.5px;
+  font-weight: 700; letter-spacing: .04em; border: 1px solid transparent; white-space: nowrap; }
+.wg-b-tor { background: rgba(220, 38, 38, .12); color: #b91c1c; border-color: rgba(220, 38, 38, .35); }
+.wg-b-svr { background: rgba(234, 179, 8, .16); color: #8a6100; border-color: rgba(234, 179, 8, .45); }
+.wg-b-ffw { background: rgba(22, 163, 74, .12); color: #15803d; border-color: rgba(22, 163, 74, .35); }
+.wg-b-pds { background: #7e1d1d; color: #fff; }
+.wg-b-emerg { background: #c4005a; color: #fff; box-shadow: 0 0 0 2px rgba(196, 0, 90, .25); animation: wg-pulse 1.6s ease-in-out infinite; }
+.wg-b-you { background: var(--accent-soft); color: var(--accent2); border-color: var(--accent-line); }
+.wg-b-auto { background: var(--panel3); color: var(--muted); border-color: var(--line2); }
+@keyframes wg-pulse { 50% { box-shadow: 0 0 0 5px rgba(196, 0, 90, .12); } }
+@media (prefers-reduced-motion: reduce) { .wg-b-emerg { animation: none; } }
+.tab.roomy .wg-notes { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.tab.roomy .wg-notes:empty { display: none; }
+.tab.roomy .wg-notes li { padding: 6px 10px; border-radius: 6px; background: rgba(217, 119, 6, .1); color: #92400e; }
+.tab.roomy .wg-notes li.err { background: rgba(220, 38, 38, .1); color: #b91c1c; }
+.tab.roomy .wg-chips { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s2); }
+.tab.roomy .wg-chips > button { min-width: 0; padding: 0 6px; }
+.tab.roomy .wg-chips > button.on, .tab.roomy .wg-btns > button.tool.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent2); font-weight: 600; }
+.tab.roomy .wg-text { width: 100%; min-height: 320px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5; background: var(--panel); white-space: pre; overflow-x: auto; }
+.tab.roomy .wg-texthead { display: flex; justify-content: space-between; }
+.tab.roomy .wg-issue { width: 100%; height: 40px; font-size: 14px; }
+/* active and automatic warnings */
+.tab.roomy .wg-list { display: flex; flex-direction: column; gap: var(--s3); }
+.tab.roomy .wg-list > .hint { margin: 0; }
+.tab.roomy .wg-item { padding: var(--s3) var(--s3) var(--s3) var(--s4); background: var(--panel); border: 1px solid var(--line);
+  border-left: 4px solid var(--wc, var(--accent)); border-radius: var(--r); display: flex; flex-direction: column; gap: var(--s2); }
+.tab.roomy .wg-item-head { display: flex; align-items: center; gap: var(--s2); }
+.tab.roomy .wg-item-head .grow { flex: 1 1 auto; }
+.tab.roomy .wg-left { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; }
+.tab.roomy .wg-item-meta { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+.tab.roomy .wg-item-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.tab.roomy .wg-item-btns > button { height: 26px; font-size: 12px; padding: 0 8px; }
+.tab.roomy .wg-detail { margin-top: var(--s2); padding: var(--s4); background: var(--panel); border: 1px solid var(--line2); border-radius: var(--r);
+  display: flex; flex-direction: column; gap: var(--s3); }
+.tab.roomy .wg-detail .wg-badge { align-self: flex-start; }
+.tab.roomy .wg-vers { display: flex; flex-wrap: wrap; gap: 6px; }
+.tab.roomy .wg-ver { height: 26px; font-size: 11.5px; padding: 0 8px; }
+.tab.roomy .wg-pre { margin: 0; max-height: 360px; overflow: auto; padding: var(--s3); background: var(--panel2); border-radius: 6px;
+  font-family: var(--mono); font-size: 11px; line-height: 1.5; white-space: pre; }
+.tab.roomy .wg-ver.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent2); }
+/* Themes tab */
+.tab.roomy .wg-seg > button.on { background: var(--accent-soft); color: var(--accent2); font-weight: 600; }
+.th-swatches { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); }
+.th-swatches > button { justify-content: flex-start; gap: var(--s2); height: 36px; padding: 0 var(--s3); }
+.th-swatches > button.on { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); font-weight: 600; }
+.th-dot { width: 16px; height: 16px; border-radius: 50%; flex: 0 0 auto; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .15); }
+.th-dot.th-default { background: conic-gradient(#0ea5e9 0 50%, #3d8bfd 50% 100%); }
+:root[data-theme="dark"][data-accent] button.accent { color: var(--accent); }
+:root[data-motion="reduce"] *, :root[data-motion="reduce"] *::before, :root[data-motion="reduce"] *::after {
+  animation: none !important; transition: none !important; scroll-behavior: auto !important; }

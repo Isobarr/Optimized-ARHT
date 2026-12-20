@@ -40,7 +40,7 @@ MS_MPH = 2.23694
 MIN_AGE = 600.0             # s a storm has been followed before it is warned
 # hail size (in) from the 0-3 km maximum reflectivity (dBZ)
 HAIL = ((70.0, 2.75), (67.0, 2.50), (65.0, 1.75), (62.0, 1.25), (60.0, 1.00), (57.0, 0.75), (53.0, 0.50))
-RANK = {"SPS": 0, "SVR": 1, "TOR": 2}
+RANK = {"FFW": -1, "SPS": 0, "SVR": 1, "TOR": 2}      # a flash flood warning (WarnGen's) is apart from the storm warnings
 # (minutes valid, back half width km, front half width km, km behind the anchor): SPS / SVR around the
 # storm's forward-flank precipitation, TOR around the tornado or the low-level rotation
 SHAPE = {"SPS": (30, 14.0, 22.0, 12.0), "SVR": (45, 14.0, 24.0, 12.0), "TOR": (20, 5.0, 10.0, 4.0)}
@@ -74,11 +74,11 @@ TOR_UH = 800.0              # m2/s2 (scaled down for low-CAPE storms with the up
 TOR_W = 20.0                # m/s: under a mature updraft
 TOR_AGE = 1200.0            # s
 EMERGENCY_TOWN = 2500       # people: a town an EF3+ tornado is heading into
-# NWS colours: SPS, SVR (Considerable / Destructive too), TOR radar indicated, TOR observed / PDS / emergency
-# TORR observed, TORP particularly dangerous situation, TORE tornado emergency: each its own colour (SVR covers
-# considerable and destructive)
-COLORS = {"SPS": (255, 228, 181), "SVR": (255, 255, 0), "TOR": (255, 0, 0), "TORR": (255, 0, 255),
-          "TORP": (160, 32, 240), "TORE": (255, 255, 255)}
+# NWS colours: SPS, SVR, TOR radar indicated, TOR observed / PDS / emergency, flash flood warning; and OARHT's own for
+# what the NWS gives no colour of its own: considerable (SVRC) and destructive (SVRD) severe thunderstorm warnings, a
+# flash flood emergency (FFWE).  TORR observed, TORP particularly dangerous situation, TORE tornado emergency.
+COLORS = {"SPS": (255, 228, 181), "SVR": (255, 255, 0), "SVRC": (255, 200, 0), "SVRD": (255, 140, 0), "TOR": (255, 0, 0),
+          "TORR": (255, 0, 255), "TORP": (160, 32, 240), "TORE": (255, 255, 255), "FFW": (139, 0, 0), "FFWE": (255, 20, 147)}
 COLOR_FILE = PROJECT / "config" / "warning_colors.json"     # the user's own, over COLORS (viewer and placefile)
 
 
@@ -523,6 +523,9 @@ class WarningCenter:
         for w in self.items:                              # run out
             if w["active"] and t >= w["t1"]:
                 w["active"], w["wall1"] = False, now
+                if w.get("history") is not None:          # WarnGen's: the expiry is a version of its own
+                    w["history"].append(dict(v=len(w["history"]) + 1, action="EXP", t=float(t), wall=now, t1=float(w["t1"]),
+                                             code=self.code(w), tags=list(w["tags"]), text=w.get("text", "")))
         try:
             storms = self._assess(fields, t)
             self.last_storms = storms
@@ -748,7 +751,8 @@ class WarningCenter:
         t1 = t + SHAPE[kind][0] * 60.0 if t1 is None else t1
         storms = list(dict.fromkeys(ids + (replaces["storms"] if replaces is not None and same_poly else [])))
         w = dict(id=self._next, kind=kind, tags=list(tags), storm=s["storm"], storms=storms, t0=t, t1=t1, wall0=now,
-                 wall1=None, active=True, poly=poly, anchor=anchor, hazard=self._hazard(kind, s, tags))
+                 wall1=None, active=True, poly=poly, anchor=anchor, hazard=self._hazard(kind, s, tags),
+                 replaces=replaces["id"] if replaces is not None else None)
         self._observe(w, s)
         cm = self.county_map()
         if cm is not None:                    # its counties and its office, once: the polygon stays as issued
@@ -769,28 +773,32 @@ class WarningCenter:
         self.sim.engine.note("warning", f"{self.code(w)} #{w['id']} for {who}{how} ({w['hazard']})")
 
     # ------------------------------------------------------------------ the warning generator: a warning by hand
-    MANUAL_KINDS = {"SPS": "Special Weather Statement", "SVR": "Severe Thunderstorm Warning", "TOR": "Tornado Warning"}
+    MANUAL_KINDS = {"SPS": "Special Weather Statement", "SVR": "Severe Thunderstorm Warning", "TOR": "Tornado Warning",
+                    "FFW": "Flash Flood Warning"}
 
-    def issue_manual(self, kind: str, tags: list, poly, minutes: float, t: float, now: float) -> dict:
-        """A warning issued by hand: ``kind`` (SPS, SVR, TOR) and ``tags`` (observed, PDS, emergency, considerable, destructive ...), the
-        polygon in metres, valid ``minutes`` from model time ``t``.  It is as the automatic ones are -- map, text product, placefile -- but
-        final: no storm is tied to it, so nothing upgrades, extends or ends it before its time; cancel() ends it."""
+    def issue_manual(self, kind: str, tags: list, poly, minutes: float, t: float, now: float, storm: dict | None = None) -> dict:
+        """A warning issued by hand: ``kind`` (SPS, SVR, TOR, FFW) and ``tags`` (observed, PDS, emergency, considerable, destructive ...),
+        the polygon in metres, valid ``minutes`` from model time ``t``.  It is as the automatic ones are -- map, text product, placefile --
+        but final: no storm is tied to it, so nothing upgrades, extends or ends it before its time; cancel() ends it.  ``storm``: the
+        storm as WarnGen gives it (its place, motion, wind and hail), else the strongest one inside, else the criteria's own numbers."""
         if kind not in self.MANUAL_KINDS:
             raise ValueError(f"kind is one of {', '.join(self.MANUAL_KINDS)}")
         poly = np.asarray(poly, dtype=float)
         if poly.ndim != 2 or len(poly) < 3:
             raise ValueError("a warning needs a polygon of at least three points")
         c = poly.mean(axis=0)
-        inside = [s for s in (self.last_storms or []) if _inside(poly, s["x"], s["y"])]
-        s = max(inside, key=lambda s: (bool(s.get("tornado")), s.get("vrot", 0.0))) if inside else None
+        inside = [s for s in (self.last_storms or []) if _inside(poly, s["x"], s["y"])] if storm is None else []
+        s = storm if storm is not None else max(inside, key=lambda s: (bool(s.get("tornado")), s.get("vrot", 0.0))) if inside else None
         if s is None:                                   # no storm in it: the criteria's own numbers
             s = dict(storm=-1, x=float(c[0]), y=float(c[1]), cx=float(c[0]), cy=float(c[1]), tx=float(c[0]), ty=float(c[1]), vx=10.0, vy=8.0,
-                     wind={"TOR": 20.0, "SVR": 27.0, "SPS": 22.0}[kind], hail={"TOR": 0.0, "SVR": 1.0, "SPS": 0.5}[kind], vrot=0.0, twind=0.0,
+                     wind={"TOR": 20.0, "SVR": 27.0, "SPS": 22.0, "FFW": 0.0}[kind], hail={"TOR": 0.0, "SVR": 1.0, "SPS": 0.5, "FFW": 0.0}[kind],
+                     vrot=0.0, twind=0.0,
                      tornado=False, dbz=50.0)
-        anchor = (float(s["tx"]), float(s["ty"])) if kind == "TOR" and inside else (float(c[0]), float(c[1]))
+        anchor = (float(s["tx"]), float(s["ty"])) if kind == "TOR" and (inside or storm is not None) else (float(c[0]), float(c[1]))
         tags = [x for x in tags if x]
         w = dict(id=self._next, kind=kind, tags=list(tags), storm=s["storm"], storms=[], t0=t, t1=t + float(minutes) * 60.0, wall0=now, wall1=None,
-                 active=True, poly=poly, anchor=anchor, hazard=self._hazard(kind, s, tags), manual=True)
+                 active=True, poly=poly, anchor=anchor, hazard=self._hazard(kind, s, tags) if kind != "FFW" else "Flash flooding",
+                 manual=True)
         self._observe(w, s)
         cm = self.county_map()
         if cm is not None:
@@ -887,6 +895,8 @@ class WarningCenter:
 
     @staticmethod
     def _impact(w: dict) -> str:
+        if w.get("impact"):                             # WarnGen's, as issued
+            return w["impact"]
         code = WarningCenter.code(w)
         if w["kind"] == "TOR":
             return IMPACTS[code]
@@ -900,6 +910,8 @@ class WarningCenter:
 
     @staticmethod
     def _source(w: dict) -> str:
+        if w.get("source"):                             # WarnGen's, as issued
+            return w["source"]
         rep = w.get("report")
         if rep and "observed" in w["tags"]:
             who = REPORTERS.get(rep.get("who"), rep.get("who", "Weather spotters"))
@@ -1007,8 +1019,10 @@ class WarningCenter:
     @staticmethod
     def code(w: dict) -> str:
         if w["kind"] == "TOR":
-            return "TORE" if "emergency" in w["tags"] else "TORP" if "PDS" in w["tags"] else \
+            return "TORE" if "emergency" in w["tags"] else "TORP" if ("PDS" in w["tags"] or "considerable" in w["tags"]) else \
                 "TORR" if "observed" in w["tags"] else "TOR"
+        if w["kind"] == "FFW":
+            return "FFWE" if "emergency" in w["tags"] else "FFWC" if "considerable" in w["tags"] else "FFW"
         if w["kind"] == "SVR":
             return "SVRD" if "destructive" in w["tags"] else "SVRC" if "considerable" in w["tags"] else "SVR"
         return "SPS"
@@ -1018,7 +1032,7 @@ class WarningCenter:
         return [dict(id=w["id"], code=self.code(w), kind=w["kind"], tags=w["tags"], storm=w["storm"],
                      storms=w["storms"], t0=w["t0"],
                      t1=w["t1"], active=w["active"], hazard=w["hazard"], impact=self._impact(w), source=self._source(w),
-                     manual=bool(w.get("manual")),
+                     manual=bool(w.get("manual")), event=w.get("event"),
                      poly=[[round(float(x) / 1000, 2), round(float(y) / 1000, 2)] for x, y in w["poly"]])
                 for w in self.items]
 
@@ -1055,11 +1069,11 @@ class WarningCenter:
         end = max(begin + 1, math.ceil(end))
         timerange = f"TimeRange: {iso(begin)} {iso(end)}"
         code = self.code(w)
-        tier = {"SPS": 0, "SVR": 1, "SVRC": 2, "SVRD": 3, "TOR": 1, "TORR": 2, "TORP": 3, "TORE": 4}[code]
-        color = palette[code if code in palette else w["kind"]]
+        tier = {"SPS": 0, "SVR": 1, "SVRC": 2, "SVRD": 3, "TOR": 1, "TORR": 2, "TORP": 3, "TORE": 4, "FFW": 1, "FFWC": 2, "FFWE": 3}[code]
+        color = palette[code if code in palette else "FFW" if w["kind"] == "FFW" else w["kind"]]
         width, casing = (2, 1) if tier == 0 else (3, min(tier, 3))
         if code == "TORE": width = 4
-        label = self._text(w, proj, start_epoch)          # the NWS product, shown on hover
+        label = w.get("text") or self._text(w, proj, start_epoch)    # the NWS product (or WarnGen's, as issued), shown on hover
         label = label.replace('"', "'").replace("\r", " ").replace("\n", "\\n")
         pts = [f"{float(a):.4f},{float(b):.4f}" for a, b in zip(lat, lon)] + [f"{float(lat[0]):.4f},{float(lon[0]):.4f}"]
         return [timerange, "Color: 0 0 0", f'Line: {width + 2 * casing}, 0, "{label}"', *pts, "End:",

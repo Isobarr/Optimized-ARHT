@@ -547,6 +547,8 @@ class Simulation:
         self.reports = TornadoReports(self)     # the chasers' tornado, hail, wind and cloud reports (reports.py)
         from .outlook import Outlook
         self.outlook = Outlook(self)            # watches and mesoscale discussions (outlook.py)
+        from .warngen import WarnGen
+        self.warngen = WarnGen(self)            # products issued by hand in the WarnGen tab (warngen.py)
         self.report_photos: dict = {}           # report id -> JPEG bytes (the 3-D view's photo of the tornado)
         self._reports_failed: set = set()       # which of the two steps has logged its failure (_reports_step)
         from .lightning import LightningLog
@@ -1971,6 +1973,10 @@ class Simulation:
                                     except Exception as exc:           # a watch that cannot be written must not stop the run
                                         self._report_failed("outlook", exc)
                         try:
+                            self.warngen.step(eng.t)               # flood watches and outlooks run out on the model clock
+                        except Exception as exc:
+                            self._report_failed("warngen", exc)
+                        try:
                             self.lightning.step(self, eng.t)
                         except Exception as exc:           # nor must a lightning strike
                             self._report_failed("lightning", exc)
@@ -3360,6 +3366,7 @@ class Simulation:
             d["warnings"] = self.warnings.to_json()
             d["tornado_reports"] = self.reports.to_json()
             d.update(self.outlook.to_json())                           # watches and mesoscale discussions
+            d.update(self.warngen.to_json())                           # WarnGen's flood watches and outlooks
             d["storm_reports"] = self.reports.storm_json()
             d["metars_version"] = self.metars.version
         return d

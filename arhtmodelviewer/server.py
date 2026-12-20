@@ -526,6 +526,20 @@ class Handler(BaseHTTPRequestHandler):
                 if text is None:
                     return self._error(404, "no such product")
                 return self._json({"id": pid, "kind": product, "title": title, "text": text})
+            if path in ("/api/warngen/storms", "/api/warngen/details"):    # WarnGen (warngen.py): the storms; one product's details
+                sim = APP.sim
+                if sim is None or sim.engine is None:
+                    return self._error(404, "no run")
+                with sim.lock:
+                    if path == "/api/warngen/storms":
+                        return self._json({"t": float(sim.engine.t), "storms": sim.warngen.storms()})
+                    try:
+                        got = sim.warngen.details(str(q.get("kind") or "warning"), int(q.get("id", 0)))
+                    except ValueError:
+                        return self._error(400, "id is a product's number")
+                if got is None:
+                    return self._error(404, "no such product")
+                return self._json(got)
             if path == "/api/lightning/strikes":
                 # the last hour's ground strikes for the radar map (lightning.py): [x km, y km, age s], the newest MAX_MAP first
                 sim = APP.sim
@@ -687,6 +701,18 @@ class Handler(BaseHTTPRequestHandler):
                 lines = geo.map_lines(proj)
                 body = json.dumps(lines, separators=(",", ":")).encode()
                 return self._send(200, gzip.compress(body, 5), encoding="gzip", cache=True)
+            if path == "/api/map/counties":            # detailed county lines for the view, zoomed in
+                from . import counties as _counties
+                try:
+                    box = [float(q[k]) for k in ("x0", "y0", "x1", "y1")]
+                    lat0, lon0, tol = float(q.get("lat0", 35.0)), float(q.get("lon0", -97.0)), float(q.get("tol", 0.1))
+                except (KeyError, ValueError):
+                    return self._error(400, "x0, y0, x1, y1 (km) are needed")
+                if not all(map(math.isfinite, box + [lat0, lon0, tol])) or box[2] <= box[0] or box[3] <= box[1] \
+                        or box[2] - box[0] > 2000 or box[3] - box[1] > 2000:
+                    return self._error(400, "the box must be at most 2000 km across")
+                body = json.dumps(_counties.lines_in(lat0, lon0, box, max(tol, 0.0)), separators=(",", ":")).encode()
+                return self._send(200, gzip.compress(body, 5), encoding="gzip")
             if path == "/api/sites":
                 proj = geo.Lambert(float(q.get("lat0", 35.0)), float(q.get("lon0", -97.0)))
                 out = []
@@ -1610,20 +1636,22 @@ class Handler(BaseHTTPRequestHandler):
                 box = body.get("box")
                 sim.settings["fire_area"] = [float(v) for v in box] if box else None
                 return self._json({"ok": True})
-            if path == "/api/warnings/issue":                # a warning by hand (km polygon)
+            if path in ("/api/warngen/preview", "/api/warngen/issue", "/api/warngen/cancel"):   # WarnGen (warngen.py)
+                from .warngen import DraftError
+                if sim.engine is None:
+                    return self._error(409, "start the run first: warnings go out on its storms and its clock")
+                draft = body.get("draft") if isinstance(body.get("draft"), dict) else {}
                 try:
-                    pts = [[1000.0 * float(a), 1000.0 * float(b)] for a, b in body["poly"]]
                     with sim.lock:
-                        w = sim.warnings.issue_manual(str(body.get("kind") or "TOR"), [str(t) for t in body.get("tags") or []], pts,
-                                                      min(max(float(body.get("minutes") or 30.0), 5.0), 240.0), float(sim.engine.t), time.time())
-                        code = sim.warnings.code(w)
+                        if path == "/api/warngen/preview":
+                            return self._json(sim.warngen.preview(draft))
+                        if path == "/api/warngen/issue":
+                            return self._json(sim.warngen.issue(draft, force=bool(body.get("force"))))
+                        return self._json({"ok": sim.warngen.cancel(str(body.get("kind") or "warning"), int(body.get("id", 0)))})
+                except DraftError as e:
+                    return self._json({"error": str(e), "problems": e.problems}, 422)
                 except (KeyError, ValueError, TypeError) as e:
                     return self._error(400, str(e))
-                return self._json({"id": w["id"], "code": code})
-            if path == "/api/warnings/cancel":
-                with sim.lock:
-                    ok = sim.warnings.cancel(int(body.get("id", 0)), time.time())
-                return self._json({"ok": ok})
             if path == "/api/run/start":
                 sim.start()
                 sim.resume()

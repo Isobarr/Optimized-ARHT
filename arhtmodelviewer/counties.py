@@ -199,6 +199,25 @@ def _simple(P) -> bool:
     return True
 
 
+@lru_cache(maxsize=4)
+def _map_for(lat0: float, lon0: float) -> "CountyMap":
+    from .geo import Lambert
+    return CountyMap(Lambert(lat0, lon0))
+
+
+def lines_in(lat0: float, lon0: float, box_km, tol_km: float) -> list:
+    """The county outlines (this database's full detail, as the warnings use) meeting ``box_km`` (x0, y0, x1, y1),
+    each [x0, y0, x1, y1, ...] km, points closer than ``tol_km`` thinned out: the map's county lines when zoomed in
+    (its own basemap layer is far coarser, off by hundreds of metres from these)."""
+    from .geo import _simplify
+    cm = _map_for(round(float(lat0), 3), round(float(lon0), 3))
+    out = []
+    for _r, _c, R in cm.rings_near(tuple(v * 1000.0 for v in box_km)):
+        xy = _simplify(R / 1000.0, tol_km) if tol_km > 0 else R / 1000.0
+        out.append([round(float(v), 3) for v in xy.ravel()])
+    return out
+
+
 class CountyMap:
     """The counties in one projection's metres (rings projected as they are first needed)."""
 

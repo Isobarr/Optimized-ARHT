@@ -8,7 +8,10 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
 <script>(() => { let t = null; try { t = localStorage.getItem("arht-theme"); } catch (e) {}  // the ☾ / ☀ choice, else the device's dark mode
-  if (t ? t === "dark" : !!(window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches)) document.documentElement.setAttribute("data-theme", "dark"); })();</script>
+  if (t ? t === "dark" : !!(window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches)) document.documentElement.setAttribute("data-theme", "dark");
+  try { const a = JSON.parse(localStorage.getItem("arht-accent") || "null"), r = document.documentElement;   // Themes tab: accent, motion
+    if (a && a.vars) { r.setAttribute("data-accent", a.name); for (const k in a.vars) r.style.setProperty(k, a.vars[k]); }
+    if (localStorage.getItem("arht-motion") === "reduce") r.setAttribute("data-motion", "reduce"); } catch (e) {} })();</script>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -35,6 +38,7 @@
       <button data-tab="storms" title="Storms: where and how they start (auto outbreak, placed cells, initiation zones, mergers)"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 16.9A5 5 0 0 0 18 7h-1.26a8 8 0 1 0-11.62 9"/><polyline points="13 11 9 17 15 17 11 23"/></svg><span>Storms</span></button>
       <button data-tab="fronts" title="Fronts, drylines and outflow"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17c3-6 6-6 9 0s6 6 9 0"/><path d="M6 13l-2-3 4 0z" fill="currentColor"/><path d="M14 13l-2-3 4 0z" fill="currentColor"/></svg><span>Fronts</span></button>
       <button data-tab="radars" title="Radar sites and the GR2Analyst feed"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><line x1="12" y1="12" x2="18.5" y2="5.5"/><circle cx="12" cy="12" r="1" fill="currentColor"/></svg><span>Radar</span></button>
+      <button data-tab="warngen" title="WarnGen: issue your own warnings, statements, watches and outlooks on the run's storms"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>WarnGen</span></button>
       <button data-tab="physics" title="Physics and run speed"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><path d="M4.93 19.07l2.83-2.83"/><path d="M16.24 7.76l2.83-2.83"/><circle cx="12" cy="12" r="3"/></svg><span>Physics</span></button>
       <button data-tab="outputs" title="Outputs: which maps the run makes (fewer: lighter frames, a little faster)"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span>Outputs</span></button>
       <div class="rail-group">Modes</div>
@@ -44,6 +48,7 @@
       <div class="rail-spacer"></div>
       <button data-tab="files" title="Saved setups and library folders"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span>Files</span></button>
       <button data-tab="log" title="Console: the run's messages"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span>Console</span></button>
+      <button data-tab="themes" title="Themes: light or dark, the accent colour, motion"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5"/><circle cx="17.5" cy="10.5" r=".5"/><circle cx="8.5" cy="7.5" r=".5"/><circle cx="6.5" cy="12.5" r=".5"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.65-.75 1.65-1.69 0-.44-.18-.84-.44-1.13-.29-.29-.44-.65-.44-1.13a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.55-2.5 5.55-5.55C21.97 6.01 17.46 2 12 2z"/></svg><span>Themes</span></button>
       <button data-tab="help" title="Guide: how to use OARHT"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg><span>Guide</span></button>
       <button data-tab="credits" title="About"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg><span>About</span></button>
     </nav>
@@ -106,7 +111,6 @@
         <button id="toolVolume" class="tool" title="3-D view: drag a box on the map around a storm and see it in 3-D (reflectivity, updrafts, vorticity, or the cloud as the eye sees it), like GR2Analyst's volume explorer; orbit, fly or stand on the ground, and go back in time like the radar's replay">3-D view</button>
         <button id="toolLoop" class="tool" title="Make an animated GIF loop of a radar product at a tilt over any range of volumes, framed on the map in view">Loop maker</button>
         <button id="toolSurvey" class="tool" title="Every tornado of the run, rated and named, with its damage survey (Google Earth, GR2Analyst placefile)">Tornado list</button>
-        <button id="toolWarnGen" class="tool" title="Issue a warning by hand: pick its type and length, click a storm (an automatic outline) or the corners of a polygon, Issue">Warn gen</button>
         <button id="shiftLatch" class="tool touch-only" type="button" aria-pressed="false" title="Stands in for holding Shift on a touch screen: the Move tool locks a dropped patch there, and dragging a low's L moves only the meeting point">⇧ Shift</button>
       </div>
     </section>
@@ -691,10 +695,218 @@
       <h3>Warning colors</h3>
       <div id="warnColors" class="row grid2"></div>
       <div class="row buttons"><button id="warnColorsReset" title="Back to the NWS colors">NWS colors</button></div>
-      <p class="hint">Used on the map and in the warnings placefile (GR2Analyst picks a change up at its next refresh). Severe thunderstorm covers Considerable and Destructive too.</p>
+      <p class="hint">Used on the map and in the warnings placefile (GR2Analyst picks a change up at its next refresh). Considerable and Destructive severe thunderstorm warnings and flash flood warnings have their own.</p>
       <p class="hint">METARs (simulated, every 10 model minutes, at the real airports within 250 km of the run's radars; the METAR shows on hover): Placefile Manager → + → <code id="placeMetar"></code>.</p>
       <p class="hint">Lightning (cloud-to-ground strikes of the last 60 model minutes, from the storms' graupel and ice; the strike icons of PlacefileNation's 60-minute lightning file, one per 20 minutes of age): Placefile Manager → + → <code id="placeLightning"></code>.</p>
       <p class="hint">Storm reports (the chasers' tornado, hail, wind, wall cloud and funnel cloud reports, as local storm reports; time, place, county, reporter and remark on hover): Placefile Manager → + → <code id="placeReports"></code>.</p>
+    </section>
+
+    <section id="tab-warngen" class="tab roomy">
+      <p class="hint wg-intro">Issue your own warnings, statements, watches and outlooks on the run's storms. Everything follows the
+        simulation's clock and is marked as a simulated product, never an official NWS one. Draw on the radar map as usual: it stays live.</p>
+      <div id="wgNoRun" class="wg-banner hidden">Start or load a run: warnings go out on its storms and its clock.</div>
+
+      <h3>Warning product</h3>
+      <div class="wg-group">
+        <label class="wg-field">Product
+          <select id="wgProduct">
+            <optgroup label="Warnings">
+              <option value="TOR">Tornado Warning (TOR)</option><option value="SVR">Severe Thunderstorm Warning (SVR)</option>
+              <option value="FFW">Flash Flood Warning (FFW)</option><option value="SPS">Special Weather Statement (SPS)</option></optgroup>
+            <optgroup label="Follow-up statements">
+              <option value="SVS">Severe Weather Statement (SVS)</option><option value="FFS">Flash Flood Statement (FFS)</option></optgroup>
+            <optgroup label="Watches, outlooks and discussions">
+              <option value="TOA">Tornado Watch</option><option value="SVA">Severe Thunderstorm Watch</option>
+              <option value="FFA">Flood Watch</option><option value="OUTLOOK">Convective Outlook (Day 1)</option>
+              <option value="MCD">Mesoscale Discussion</option></optgroup>
+          </select></label>
+        <div class="wg-for wg-pair" data-for="SVS FFS">
+          <label class="wg-field">Follows warning <select id="wgFollow"></select></label>
+          <label class="wg-field">Action
+            <select id="wgAction"><option value="CON">Continue / update (CON)</option><option value="EXT">Extend expiration (EXT)</option>
+              <option value="CAN">Cancel (CAN)</option></select></label>
+        </div>
+        <p class="hint wg-for" data-for="SVS FFS">Upgrade or downgrade by changing the tags; redraw or trim the polygon to edit its area (a follow-up may only shrink it).</p>
+        <div class="wg-kv"><span>Event identifier</span><b id="wgEvent">–</b></div>
+        <label class="wg-field">Headline <input id="wgHeadline" type="text" placeholder="Automatic (e.g. ...TORNADO EMERGENCY FOR MOORE...)"></label>
+      </div>
+
+      <h3>Issuing organization</h3>
+      <div class="wg-group wg-pair">
+        <label class="wg-field">Organization <input id="wgOrg" type="text" placeholder="Automatic: the office for the area"></label>
+        <label class="wg-field">Office identifier <input id="wgOffice" type="text" maxlength="4" placeholder="Auto (e.g. OUN)"></label>
+      </div>
+
+      <h3>Hazard configuration</h3>
+      <div class="wg-group">
+        <div class="wg-pair wg-for" data-for="TOR SVR SPS SVS">
+          <label class="wg-field wg-for" data-for="SVR SPS SVS">Max wind gust (mph) <input id="wgWind" type="number" min="0" max="200" step="5" value="60"></label>
+          <label class="wg-field">Max hail size (in) <input id="wgHail" type="number" min="0" max="8" step="0.25" value="1.00"></label>
+        </div>
+        <div class="wg-pair wg-for" data-for="FFW FFS">
+          <label class="wg-field">Rain so far (in) <input id="wgRainFell" type="number" min="0" max="30" step="0.5" value="2"></label>
+          <label class="wg-field">Additional rain (in) <input id="wgRainMore" type="number" min="0" max="30" step="0.5" value="1"></label>
+        </div>
+        <div class="wg-for" data-for="TOA SVA">
+          <label class="chk wg-for" data-for="TOA"><input id="wgWatchPds" type="checkbox"> Particularly Dangerous Situation (PDS) watch</label>
+          <p class="hint">Probabilities (%): blank fills SPC-style values from the environment.</p>
+          <div id="wgWatchProbs" class="wg-probs"></div>
+        </div>
+        <div class="wg-for" data-for="OUTLOOK">
+          <div class="wg-pair">
+            <label class="wg-field">Category <select id="wgRisk"><option>TSTM</option><option>MRGL</option><option selected>SLGT</option>
+              <option>ENH</option><option>MDT</option><option>HIGH</option></select></label>
+            <label class="wg-field">Tornado % <select id="wgOTor"></select></label>
+            <label class="wg-field">Wind % <select id="wgOWind"></select></label>
+            <label class="wg-field">Hail % <select id="wgOHail"></select></label>
+          </div>
+          <div class="wg-checks"><label class="chk"><input id="wgSigTor" type="checkbox"> Significant tornado</label>
+            <label class="chk"><input id="wgSigWind" type="checkbox"> Significant wind</label>
+            <label class="chk"><input id="wgSigHail" type="checkbox"> Significant hail</label></div>
+        </div>
+        <div class="wg-pair wg-for" data-for="MCD">
+          <label class="wg-field">Concerning <select id="wgConcern"><option value="tor_likely">Tornado Watch likely</option>
+            <option value="svr_likely">Severe Thunderstorm Watch likely</option><option value="watch_possible">Watch possible</option>
+            <option value="watch_unlikely">Watch unlikely</option><option value="pds">PDS: Tornado Watch likely</option>
+            <option value="rain">Heavy rainfall</option></select></label>
+          <label class="wg-field">Watch probability (%) <input id="wgWp" type="number" min="5" max="95" step="5" value="60"></label>
+        </div>
+        <p class="wg-sub">Wording <span class="hint">(blank: written for you; anything typed is used as is)</span></p>
+        <label class="wg-field"><span id="wgHazardLabel">Hazard</span> <textarea id="wgHazard" rows="2"></textarea></label>
+        <label class="wg-field wg-for" data-for="TOR SVR FFW SPS SVS FFS">Source <textarea id="wgSource" rows="2"></textarea></label>
+        <label class="wg-field wg-for" data-for="TOR SVR FFW SPS SVS FFS FFA">Expected impacts <textarea id="wgImpact" rows="3"></textarea></label>
+        <label class="wg-field wg-for" data-for="TOR SVR FFW SPS SVS FFS FFA">Precautionary / preparedness actions <textarea id="wgActions" rows="3"></textarea></label>
+        <label class="wg-field"><span id="wgInfoLabel">Additional information</span> <textarea id="wgInfo" rows="2"></textarea></label>
+        <label class="wg-field">Affected counties / areas <textarea id="wgCounties" rows="2" placeholder="Automatic from the polygon"></textarea></label>
+        <label class="wg-field wg-for" data-for="TOR SVR FFW SPS SVS FFS">Affected cities <input id="wgCities" type="text" placeholder="Automatic from the polygon"></label>
+      </div>
+
+      <h3>Severity and warning tags</h3>
+      <div class="wg-group">
+        <div id="wgTags"></div>
+        <div id="wgBadges" class="wg-badges"></div>
+        <ul id="wgTagNotes" class="wg-notes"></ul>
+      </div>
+
+      <h3>Storm motion</h3>
+      <div class="wg-group">
+        <div class="wg-btns">
+          <button id="wgPickStorm" class="tool" title="Click a storm on the map: its place, motion, wind and hail fill in (click anywhere else: just the place)">Pick storm on map</button>
+          <button id="wgStormsRefresh" title="Read the run's storms again">Refresh storms</button>
+        </div>
+        <label class="wg-field">Tracked storms <select id="wgStormList"><option value="">–</option></select></label>
+        <div class="wg-pair">
+          <label class="wg-field">Moving toward (°) <input id="wgDir" type="number" min="0" max="359" step="5" value="45"></label>
+          <label class="wg-field">Speed (mph) <input id="wgSpeed" type="number" min="0" max="120" step="5" value="30"></label>
+        </div>
+        <div class="wg-kv"><span>Storm location</span><b id="wgLoc">Not set</b></div>
+        <label class="wg-field">Location wording <input id="wgLocText" type="text" placeholder="Automatic (e.g. 6 miles southwest of Moore)"></label>
+      </div>
+
+      <h3>Warning duration</h3>
+      <div class="wg-group">
+        <div id="wgDurations" class="wg-chips"></div>
+        <div class="wg-pair">
+          <label class="wg-field">Custom (minutes) <input id="wgMinutes" type="number" min="5" max="4320" step="5" value="30"></label>
+          <label class="wg-field" title="Minutes from the simulation's clock (negative: back-dated)">Issue offset (min) <input id="wgOffset" type="number" min="-60" max="60" step="1" value="0"></label>
+        </div>
+        <div class="wg-kv"><span>Issue time</span><b id="wgIssueAt">–</b></div>
+        <div class="wg-kv"><span>Expires</span><b id="wgExpireAt">–</b></div>
+      </div>
+
+      <h3>Polygon</h3>
+      <div class="wg-group">
+        <div class="wg-btns">
+          <button id="wgModeVertex" class="tool" title="Click each corner on the map; double-click or Enter to finish">Vertices</button>
+          <button id="wgModeFree" class="tool" title="Hold the mouse and draw the outline">Freehand</button>
+          <button id="wgModeEdit" class="tool" title="Drag a corner to move it, a midpoint to add one, inside to move the whole polygon; double-click a corner (or Delete over it) to remove it">Edit</button>
+        </div>
+        <div class="wg-pair">
+          <label class="wg-field">Threat width (km) <input id="wgWidth" type="number" min="4" max="150" step="2" value="20"></label>
+          <div class="wg-field wg-end"><button id="wgAuto" class="accent" title="A storm-based polygon from the storm's place, motion, the duration and the threat width">Generate from storm</button></div>
+        </div>
+        <div class="wg-btns">
+          <button id="wgUndo" title="Undo (Ctrl+Z)">Undo</button><button id="wgRedo" title="Redo (Ctrl+Y)">Redo</button>
+          <button id="wgClear" title="Remove the polygon">Clear</button>
+        </div>
+        <div class="wg-stats">
+          <div class="wg-kv"><span>Vertices</span><b id="wgVerts">0</b></div>
+          <div class="wg-kv"><span>Area</span><b id="wgArea">–</b></div>
+        </div>
+        <div class="wg-kv wg-wrap"><span>Counties</span><b id="wgCountyList">–</b></div>
+        <div class="wg-kv wg-wrap"><span>Cities</span><b id="wgCityList">–</b></div>
+        <div class="wg-kv wg-wrap"><span>Arrival times</span><b id="wgArrivals">–</b></div>
+      </div>
+
+      <h3>Live warning text</h3>
+      <div class="wg-group">
+        <ul id="wgProblems" class="wg-notes"></ul>
+        <div class="wg-texthead"><span id="wgTextState" class="hint">Updates as you edit</span></div>
+        <textarea id="wgText" class="wg-text" rows="18" spellcheck="false" placeholder="Pick a product and draw a polygon: the text appears here."></textarea>
+      </div>
+
+      <h3>Issue</h3>
+      <div class="wg-group">
+        <button id="wgIssue" class="accent wg-issue">Issue simulated warning</button>
+        <div class="wg-btns">
+          <button id="wgGenerate" title="Write the text again from the fields (drops edits made in the text box)">Generate warning</button>
+          <button id="wgPreview" title="Open the text and show the polygon on the map">Preview</button>
+          <button id="wgCopy" title="Copy the text (marked as a simulated, unofficial product)">Copy text</button>
+        </div>
+        <div class="wg-btns">
+          <button id="wgSave" title="Keep this draft in this browser (it comes back after a reload)">Save draft</button>
+          <button id="wgReset" title="Back to the product's defaults (keeps the product)">Reset</button>
+          <button id="wgCancel" title="Discard the draft and put the drawing tools away">Cancel</button>
+        </div>
+        <p id="wgIssueNote" class="hint"></p>
+      </div>
+
+      <h3>Active warnings</h3>
+      <div class="wg-group">
+        <div id="wgActive" class="wg-list"><p class="hint">None issued yet.</p></div>
+        <div id="wgActiveDetail"></div>
+      </div>
+
+      <h3>Automated NWS warnings</h3>
+      <div class="wg-group">
+        <p class="hint">Issued by the simulation's own automatic warning system: read-only, and kept apart from yours.</p>
+        <div id="wgAutoList" class="wg-list"><p class="hint">None in effect.</p></div>
+        <div id="wgAutoDetail"></div>
+      </div>
+
+      <h3>Map display</h3>
+      <div class="wg-group">
+        <label class="wg-field">Fill opacity <input id="wgFill" type="range" min="0" max="0.5" step="0.02" value="0"></label>
+        <label class="wg-field">Outline thickness <input id="wgThick" type="range" min="0.5" max="3" step="0.25" value="1"></label>
+        <div class="wg-checks">
+          <label class="chk"><input id="wgLabels" type="checkbox" checked> Labels</label>
+          <label class="chk"><input id="wgCountdown" type="checkbox" checked> Expiration countdowns</label>
+          <label class="chk"><input id="wgSeverity" type="checkbox" checked> Severity indicators</label>
+        </div>
+        <p class="hint">Colors: Radar tab → Warning colors. The Warnings switch in Settings → Map shows or hides them all.</p>
+      </div>
+    </section>
+
+    <section id="tab-themes" class="tab roomy">
+      <p class="hint wg-intro">How OARHT looks in this browser. The map's own colour tables are under Settings, the warning colours under Radar.</p>
+      <h3>Appearance</h3>
+      <div class="wg-group">
+        <div class="wg-seg" id="thMode">
+          <button type="button" data-mode="light">Light</button><button type="button" data-mode="dark">Dark</button>
+          <button type="button" data-mode="device">Match device</button>
+        </div>
+        <p class="hint">The ☾ / ☀ button at the top switches between light and dark too.</p>
+      </div>
+      <h3>Accent colour</h3>
+      <div class="wg-group">
+        <div id="thAccents" class="th-swatches"></div>
+        <p class="hint">Buttons, the selected tab, highlights and focus rings.</p>
+      </div>
+      <h3>Motion</h3>
+      <div class="wg-group">
+        <label class="chk"><input id="thMotion" type="checkbox"> Reduce motion</label>
+        <p class="hint">No sliding sections or pulsing emergency badges.</p>
+      </div>
     </section>
 
     <section id="tab-outputs" class="tab">
@@ -1072,6 +1284,7 @@
 <script src="/static/js/chasetab.js"></script>
 <script src="/static/js/forecast.js"></script>
 <script src="/static/js/initdata.js"></script>
+<script src="/static/js/warngen.js"></script>
 <script src="/static/js/app.js"></script>
 </body>
 </html>

@@ -93,6 +93,9 @@ function viewer() {
   context.Trop = {init() {}, apply() {}, read() { return {}; }, onPoll() {}, showingPreview() { return false; }, draw() {}};
   context.Metar = {init() {}, onPoll() {}, draw() {}, hit() { return null; }, card() {}};
   context.Vol = {init() {}, open() {}, drawBox() {}};
+  context.Warngen = {init() {}, onPoll() {}, onTab() {}, draw() {}, drawLabels() {}, drawProducts() {}, click() { return false; }, dblClick() { return false; },
+    press() { return null; }, grabbable() { return false; }, freehand() {}, hover() {}, warningAt() { return null; }, showWarning() {},
+    style() { return {fill: 0, thick: 1, labels: true, countdown: true, severity: true}; }, TOOL_HINTS: {}, COLOR_KEY: {}};
   context.Init = {init() {}, showing() { return false; }, composeKey() { return null; }, draw() {}, render() {}};
   context.applyTheme = () => {};
   context.setInterval = () => 0; context.clearInterval = () => {};   // the lightning poll

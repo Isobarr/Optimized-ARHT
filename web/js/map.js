@@ -17,6 +17,8 @@ class MapView {
     this._ppiGL = undefined;                           // PPIGL once tried; null: no WebGL 2 (JavaScript path)
     this._gridGL = undefined;                          // GridGL once tried (the smooth grid products); null: none
     this.showCounties = true;
+    this.fetchCounties = null;                         // fn(box km, tol km) -> Promise of detailed county lines
+    this._fine = null; this._fineBusy = false; this._fineFail = 0;
     this.overlay = null;                               // fn(ctx, map)
     this.onClick = null; this.onHover = null; this.onDragRect = null; this.onDblClick = null;
     // onPress(x, y, event) may grab the mouse for an object on the map: it returns
@@ -65,8 +67,32 @@ class MapView {
   toWorld(px, py) { return [(px - this.W / 2) / this.scale + this.cx, (this.H / 2 - py) / this.scale + this.cy]; }
   center(x, y, scale) { this.cx = x; this.cy = y; if (scale) this.scale = scale; this.redraw(); }
 
+  // Zoomed in, the counties in full detail round the view (the basemap's own county layer is thinned to km-sized
+  // steps: hundreds of metres off the warnings' county outlines and the towns).  Fetched for a box three views wide
+  // at under half a pixel's detail; again when the view leaves the box or zooms in past a pixel's detail.
+  _fineCounties(s) {
+    if (!this.fetchCounties || s <= 2.5) return null;
+    const hw = this.W / s / 2, hh = this.H / s / 2, f = this._fine;
+    const view = [this.cx - hw, this.cy - hh, this.cx + hw, this.cy + hh];
+    const fits = !!f && view[0] >= f.box[0] && view[1] >= f.box[1] && view[2] <= f.box[2] && view[3] <= f.box[3];
+    if ((!fits || f.tol > 1 / s) && !this._fineBusy && Date.now() - this._fineFail > 10000) {
+      const bx = Math.min(3 * hw, 950), by = Math.min(3 * hh, 950);      // the server's limit: 2000 km across
+      if (bx > hw && by > hh) {
+        const box = [this.cx - bx, this.cy - by, this.cx + bx, this.cy + by], tol = 0.4 / s, lines = this.lines;
+        this._fineBusy = true;
+        this.fetchCounties(box, tol).then(rings => {
+          if (lines !== this.lines) return;                               // a new map meanwhile
+          const p = new Path2D();
+          for (const a of rings) { p.moveTo(a[0], a[1]); for (let i = 2; i < a.length; i += 2) p.lineTo(a[i], a[i + 1]); }
+          this._fine = { box, tol, path: p };
+        }).catch(() => { this._fineFail = Date.now(); }).finally(() => { this._fineBusy = false; this.redraw(); });
+      }
+    }
+    return fits ? f.path : null;
+  }
+
   setLines(lines) {
-    this.lines = lines;
+    this.lines = lines; this._fine = null;
     this.paths = {};
     for (const [name, polys] of Object.entries(lines || {})) {
       const p = new Path2D();
@@ -146,7 +172,7 @@ class MapView {
     for (let a = 0; a <= 4; a++) for (let b = 0; b <= 4; b++) pts.push(this.inv(...this.toWorld(a * W / 4, b * H / 4)));
     const clat = this.inv(this.cx, this.cy)[0];
     const mpp = 1000 / this.scale / Math.min(dpr, 2);
-    let z = Math.round(Math.log2(156543.03 * Math.cos(clat * Math.PI / 180) / mpp));
+    let z = Math.ceil(Math.log2(156543.03 * Math.cos(clat * Math.PI / 180) / mpp) - 0.25);
     z = Math.max(2, Math.min(18, z));
     const tileXY = (la, lo, zz) => { const n = 2 ** zz, lr = Math.max(-85, Math.min(85, la)) * Math.PI / 180;
       return [(lo + 180) / 360 * n, (1 - Math.log(Math.tan(lr) + 1 / Math.cos(lr)) / Math.PI) / 2 * n]; };
@@ -188,7 +214,7 @@ class MapView {
   // held Shift key.
   _bind() {
     const c = this.canvas, TOOLS = ['zone', 'fire', 'volume', 'tornado'];
-    const PAINT = ['brush', 'coldbrush', 'inflowbrush'];     // tools that paint a stroke (or, the last two, click a spot)
+    const PAINT = ['brush', 'coldbrush', 'inflowbrush', 'wgfree'];   // tools that paint a stroke (coldbrush / inflowbrush: or click a spot)
     const pts = new Map();                                   // pointerId -> [px, py], the pointers down
     const local = e => { const r = c.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
     const ev = e => ({ shiftKey: e.shiftKey || !!this.shiftLatch, button: e.button, pointerType: e.pointerType });
@@ -197,7 +223,9 @@ class MapView {
     c.addEventListener('wheel', e => {
       e.preventDefault();
       const [px, py] = local(e);
-      this._zoomAt(px, py, Math.exp(-e.deltaY * 0.0015));
+      const dy = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.H : 1);    // lines / pages -> pixels
+      const k = e.ctrlKey ? 0.01 : 0.0015;                                               // a trackpad pinch: small deltas
+      this._zoomAt(px, py, Math.exp(Math.max(-0.5, Math.min(0.5, -dy * k))));
     }, { passive: false });
     const pinchStart = () => {
       const [[ax, ay], [bx, by]] = [...pts.values()];
@@ -375,7 +403,7 @@ class MapView {
       g.save(); g.setTransform(dpr * s, 0, 0, -dpr * s, dpr * ox, dpr * oy);
       g.lineJoin = 'round';
       if (this.showCounties && s > 0.9 && this.paths.counties) {
-        g.lineWidth = 0.6 / s; g.strokeStyle = s > 3 ? '#4a5568' : '#343d4b'; g.stroke(this.paths.counties);
+        g.lineWidth = 0.6 / s; g.strokeStyle = s > 3 ? '#4a5568' : '#343d4b'; g.stroke(this._fineCounties(s) || this.paths.counties);
       }
       if (this.paths.coast) { g.lineWidth = 1.0 / s; g.strokeStyle = '#6f87a8'; g.stroke(this.paths.coast); }
       if (this.paths.states) { g.lineWidth = 1.3 / s; g.strokeStyle = '#a3afc0'; g.stroke(this.paths.states); }
@@ -388,6 +416,11 @@ class MapView {
       const tw = g.measureText(base.attribution).width + 10;
       g.fillStyle = 'rgba(0,0,0,.55)'; g.fillRect(W - tw, H - 15, tw, 15);
       g.fillStyle = '#d8dee8'; g.fillText(base.attribution, W - tw + 5, H - 4); g.restore();
+    }
+    // WarnGen's freehand outline being drawn
+    if (this._drag && this.tool === 'wgfree' && this._drag.path) {
+      g.save(); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.strokeStyle = '#fff'; g.lineWidth = 2; g.setLineDash([6, 4]); g.lineJoin = 'round';
+      g.beginPath(); this._drag.path.forEach(([a, b], i) => i ? g.lineTo(a, b) : g.moveTo(a, b)); g.stroke(); g.restore();
     }
     // hodograph brush stroke being painted: as wide as the brush
     if (this._drag && (this.tool === 'brush' || this.tool === 'coldbrush' || this.tool === 'inflowbrush') && this._drag.path) {
@@ -429,7 +462,7 @@ class MapView {
     const W = this.W, H = this.H;
     const key = [this.cx, this.cy, this.scale, W, H, !!P.smooth].join(',');
     if (!this._ppiCache || this._ppiCache.key !== key) {
-      const step = this.scale > 6 ? 1 : 2;
+      const step = W * H > 2.5e6 ? 2 : 1;                       // full resolution, but for a huge window
       const w = Math.ceil(W / step), h = Math.ceil(H / step);
       const cv = this._ppiCache && this._ppiCache.canvas.width === w && this._ppiCache.canvas.height === h
         ? this._ppiCache.canvas : Object.assign(document.createElement('canvas'), { width: w, height: h });
@@ -457,7 +490,7 @@ class MapView {
             // gate centres at first + k*gate, radial centres at (k + 0.5)*daz
             const fg = (r - first) / gate, fa = az / daz - 0.5;
             const g0 = Math.floor(fg), a0 = Math.floor(fa), tg = fg - g0, ta = fa - a0;
-            let sum = 0, wsum = 0, n = 0;
+            let sum = 0, wsum = 0;
             for (let da = 0; da < 2; da++) {
               const rr = ((a0 + da) % nrad + nrad) % nrad;
               for (let dg = 0; dg < 2; dg++) {
@@ -466,10 +499,10 @@ class MapView {
                 const c = codes[rr * ng + gg];
                 if (c < 2) continue;
                 const wgt = (da ? ta : 1 - ta) * (dg ? tg : 1 - tg);
-                sum += wgt * c; wsum += wgt; n++;
+                sum += wgt * c; wsum += wgt;
               }
             }
-            if (n >= 2 && wsum > 0) code = Math.max(2, Math.min(255, Math.round(sum / wsum)));
+            code = wsum >= 0.5 ? Math.max(2, Math.min(255, Math.round(sum / wsum))) : 0;   // as the WebGL shader: a smooth edge
           }
           if (!code) continue;
           const o = (j * w + i) * 4, q = code * 4;
@@ -500,31 +533,32 @@ const PPI_FRAGMENT = `#version 300 es
 precision highp float; precision highp int; precision highp usampler2D;
 uniform usampler2D codes;
 uniform highp sampler2D lut;
-uniform int nrad, ng, smoothing;
+uniform int nrad, ng, smoothing, ss;
 uniform float dpr, scale, first, gate, cosE, daz, conv, rmax;
 uniform vec2 halfView, origin;        // CSS px; the view centre less the radar (km)
 out vec4 color;
 int at(int ri, int gi) { return int(texelFetch(codes, ivec2(gi, ri), 0).r); }
-void main() {
-  vec2 css = gl_FragCoord.xy / dpr;   // y up from the bottom edge
+// one sample: the colour (premultiplied) of the gate under CSS pixel css, clear where there is none
+vec4 shade(vec2 css) {
   float wx = (css.x - halfView.x) / scale + origin.x;
   float wy = (css.y - halfView.y) / scale + origin.y;
   float sgr = sqrt(wx * wx + wy * wy);
-  if (sgr > rmax) discard;
+  if (sgr > rmax) return vec4(0.0);
   float r = sgr / cosE;
   int gi = int(floor((r - first) / gate + 0.5));
-  if (gi < 0 || gi >= ng) discard;
+  if (gi < 0 || gi >= ng) return vec4(0.0);
   float az = atan(wx, wy) * 57.29578 + conv;
   if (az < 0.0) az += 360.0;
   if (az >= 360.0) az -= 360.0;
   int ri = int(floor(az / daz)) % nrad;
   int code = at(ri, gi);
   if (smoothing == 1 && code != 1) {  // RF gates (code 1) stay RF
+    // bilinear between the 4 nearest gates, the gates with data weighted in; where less than half the weight has
+    // data the pixel is clear: an echo's edge is a smooth curve between the gates, not their staircase
     float fg = (r - first) / gate, fa = az / daz - 0.5;
     int g0 = int(floor(fg)), a0 = int(floor(fa));
     float tg = fg - float(g0), ta = fa - float(a0);
     float sum = 0.0, wsum = 0.0;
-    int n = 0;
     for (int da = 0; da < 2; da++) {
       int rr = a0 + da;
       if (rr < 0) rr += nrad;
@@ -535,14 +569,29 @@ void main() {
         int c = at(rr, gg);
         if (c < 2) continue;
         float w = (da == 1 ? ta : 1.0 - ta) * (dg == 1 ? tg : 1.0 - tg);
-        sum += w * float(c); wsum += w; n++;
+        sum += w * float(c); wsum += w;
       }
     }
-    if (n >= 2 && wsum > 0.0) code = clamp(int(floor(sum / wsum + 0.5)), 2, 255);
+    code = wsum >= 0.5 ? clamp(int(floor(sum / wsum + 0.5)), 2, 255) : 0;
   }
-  if (code == 0) discard;
+  if (code == 0) return vec4(0.0);
   vec4 c = texelFetch(lut, ivec2(code, 0), 0);
-  color = vec4(c.rgb * c.a, c.a);     // the canvas is premultiplied
+  return vec4(c.rgb * c.a, c.a);      // the canvas is premultiplied
+}
+void main() {
+  vec2 css = gl_FragCoord.xy / dpr;   // y up from the bottom edge
+  // zoomed out, several gates fall in a pixel: ss x ss samples across it, averaged (no grain, no lost cores)
+  vec4 sum = vec4(0.0);
+  float k = 1.0 / float(ss);
+  for (int b = 0; b < 4; b++) {
+    if (b >= ss) break;
+    for (int a = 0; a < 4; a++) {
+      if (a >= ss) break;
+      sum += shade(css + (vec2(a, b) + 0.5 - 0.5 * float(ss)) * k / dpr);
+    }
+  }
+  color = sum * k * k;
+  if (color.a <= 0.0) discard;
 }`;
 
 class PPIGL {
@@ -572,7 +621,7 @@ class PPIGL {
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('PPI shader: ' + gl.getProgramInfoLog(prog));
     this.prog = prog;
     this.u = {};
-    for (const k of ['codes', 'lut', 'nrad', 'ng', 'smoothing', 'dpr', 'scale', 'first', 'gate', 'cosE', 'daz',
+    for (const k of ['codes', 'lut', 'nrad', 'ng', 'smoothing', 'ss', 'dpr', 'scale', 'first', 'gate', 'cosE', 'daz',
       'conv', 'rmax', 'halfView', 'origin']) this.u[k] = gl.getUniformLocation(prog, k);
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
@@ -617,6 +666,8 @@ class PPIGL {
       const u = this.u;
       gl.uniform1i(u.codes, 0); gl.uniform1i(u.lut, 1);
       gl.uniform1i(u.nrad, m.nrad); gl.uniform1i(u.ng, m.ngate); gl.uniform1i(u.smoothing, P.smooth ? 1 : 0);
+      const gatePx = m.gate / 1000 * view.scale * (w / W);              // device pixels a gate
+      gl.uniform1i(u.ss, Math.min(4, Math.max(1, Math.ceil(1 / gatePx))));
       gl.uniform1f(u.dpr, w / W); gl.uniform1f(u.scale, view.scale);
       gl.uniform1f(u.first, m.first / 1000); gl.uniform1f(u.gate, m.gate / 1000);
       gl.uniform1f(u.cosE, Math.cos(m.elev * Math.PI / 180)); gl.uniform1f(u.daz, 360 / m.nrad);
