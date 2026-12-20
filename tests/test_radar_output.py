@@ -165,71 +165,189 @@ if __name__ == '__main__':
     unittest.main()
 
 
+def spike_ray(cores, kind="wsr88d", elev=4.0, wavelength=None):
+    """three_body_spikes on one radial with hail cores (range km, peak dBZ, hail mm, width km); its outputs (host),
+    the gates' ranges (km), the core gates and the radar's detection threshold."""
+    r = rd.Radar("KTLX", 35.3, -97.3, kind=kind)
+    lam = wavelength or {"wsr88d": 0.1071, "cband": 0.0532, "tdwr": 0.0532, "dow": 0.0318}[kind]
+    gate = 250.0
+    ng = 640
+    cut = rd.Cut(elev, "both", 20.0, 28.0, True, first=2000.0, gate=gate, n_ref=ng, wavelength=lam)
+    rr = 2000.0 + np.arange(ng) * gate
+    zdb, dh = np.full(ng, -99.0), np.zeros(ng)
+    for rk, zc, dmm, wk in cores:
+        c = np.abs(rr - rk * 1000.0) < wk * 500.0
+        zdb[c] = np.maximum(zdb[c], zc - 6.0 * ((rr[c] - rk * 1000.0) / (wk * 500.0)) ** 2)
+        dh[c] = dmm
+    Z = cp.asarray(10.0 ** (0.1 * zdb[None]), dtype=cp.float32)
+    ahi = cp.asarray(np.where(dh > 0, (10.0 ** (0.1 * zdb) / 1e6) ** 0.6, 0.0)[None], dtype=cp.float32)
+    kdp = cp.zeros_like(Z)
+    pia_h, pia_dp = rd.path_attenuation(kdp, ahi, lam, gate)
+    sp = rd.three_body_spikes(cut, r, Z, cp.full(Z.shape, 10.0, cp.float32), cp.full(Z.shape, 3.0, cp.float32),
+                              cp.asarray(dh[None], dtype=cp.float32), ahi, kdp, pia_h, pia_dp)
+    out = None if sp is None else {k: v.get()[0] for k, v in sp.items()}
+    sens = r.sens_50km + 20.0 * np.log10(rr / 50000.0) + rd.SNR_THRESHOLD
+    return out, rr / 1000.0, dh > 0, sens
+
+
 class ThreeBodySpikeTests(unittest.TestCase):
-    def _cut(self, data_dbz, elev=3.0, wavelength=0.1071):
-        cut = rd.Cut(elev, "both", 20.0, 28.0, True, first=2000.0, gate=250.0, n_ref=400, wavelength=wavelength)
-        dbz = cp.asarray(data_dbz, dtype=cp.float32)
-        data = {"REF": dbz, "_has": dbz > -50.0, "VEL": cp.full(dbz.shape, 10.0, cp.float32),
-                "SW": cp.full(dbz.shape, 2.0, cp.float32), "ZDR": cp.full(dbz.shape, 0.5, cp.float32),
-                "RHO": cp.full(dbz.shape, 0.99, cp.float32)}
-        rd.add_three_body_spike(cut, data)
-        return data
+    def test_a_hail_core_throws_a_spike_downrange_with_high_zdr_low_cc_and_inbound_velocity(self):
+        sp, rk, core, sens = spike_ray([(60.0, 65.0, 40.0, 4.0)])
+        zh, zv = sp["zh"], sp["zv"]
+        on = zh > 0
+        self.assertFalse(on[rk < 60.0].any(), "nothing in front of the core")
+        first = rk[on].min()
+        self.assertGreater(first - 60.0, 3.0, "the ground answers no sooner than the core's height")
+        g0 = int(np.argmax(on))
+        g = g0 + 2
+        self.assertGreater(10 * np.log10(zh[g] / zv[g]), 3.0)
+        self.assertLess(sp["rz"][g] / np.sqrt(zh[g] * zv[g]), 0.85)
+        self.assertLess(sp["vz"][g] / zh[g], 10.0 - 10.0, "the falling stones: inbound of the core's +10 m/s")
+        far = g0 + 60
+        self.assertLess(10 * np.log10(zh[far] / zv[far]), 10 * np.log10(zh[g] / zv[g]), "ZDR falls along it")
+        self.assertLess(zh[far], zh[g], "it fades outward")
+        seen = (10 * np.log10(np.maximum(zh, 1e-10)) > sens) & ~core
+        self.assertGreater(seen.sum() * 0.25, 4.0, "a 65 dBZ core of 4 cm hail: a spike seen for km")
 
-    def test_a_hail_core_throws_a_weak_high_zdr_low_cc_spike_downrange_only(self):
-        ray = np.full(400, -99.0)
-        ray[200:208] = 68.0                           # a hail core ~52 km out
-        data = self._cut(np.stack([ray, np.full(400, -99.0)]))
-        ref, has = data["REF"].get(), data["_has"].get()
-        self.assertFalse(has[0, :200].any())          # nothing in front of the core
-        self.assertTrue(has[0, 208:230].all())        # a spike behind it
-        self.assertTrue(5.0 < ref[0, 208] < 30.0)
-        self.assertLess(ref[0, 228], ref[0, 208])     # fading outward
-        self.assertGreater(float(data["ZDR"][0, 210]), 3.0)
-        self.assertLess(float(data["RHO"][0, 210]), 0.6)
-        self.assertLess(float(data["VEL"][0, 210]), 0.0)
-        self.assertFalse(has[1].any())                # an empty ray stays empty
+    def test_no_spike_without_hail_or_from_weak_cores(self):
+        self.assertIsNone(spike_ray([(60.0, 65.0, 0.0, 4.0)])[0], "rain: no hail size")
+        self.assertIsNone(spike_ray([(60.0, rd.TBSS_ZMIN - 2.0, 20.0, 4.0)])[0])
 
-    def test_cores_under_the_threshold_and_x_band_throw_none(self):
-        ray = np.full(400, -99.0)
-        ray[200:208] = 52.0
-        self.assertFalse(self._cut(ray[None, :])["_has"][0, 208:].any())
-        ray[200:208] = 68.0
-        self.assertFalse(self._cut(ray[None, :], wavelength=0.032)["_has"][0, 208:].any())
+    def test_bigger_hail_and_stronger_cores_throw_stronger_longer_spikes(self):
+        peak, length = [], []
+        for zc, d in ((58.0, 15.0), (63.0, 30.0), (68.0, 50.0)):
+            sp, rk, core, sens = spike_ray([(60.0, zc, d, 4.0)])
+            zdb = 10 * np.log10(np.maximum(sp["zh"], 1e-10))
+            peak.append(zdb.max())
+            length.append(((zdb > sens) & ~core).sum())
+        self.assertTrue(peak[0] + 5 < peak[1] < peak[2] - 5, peak)
+        self.assertTrue(length[0] < length[1] < length[2], length)
 
-    def test_the_spike_grows_with_its_core_so_a_cores_flanks_throw_short_weak_ones(self):
-        rays = np.full((2, 400), -99.0)
-        rays[0, 200:208] = rd.TBSS_MIN['S'] + 1.0     # a ray through the core's flank
-        rays[1, 200:208] = rd.TBSS_MIN['S'] + 8.0     # one through its middle
-        data = self._cut(rays)
-        ref, has = data["REF"].get(), data["_has"].get()
-        self.assertGreater(ref[1, 208] - ref[0, 208], 10.0)
-        r_km = (2000.0 + np.arange(400) * 250.0) / 1000.0
-        seen = ref >= rd.SENS_50KM + 20.0 * np.log10(r_km / 50.0) + rd.SNR_THRESHOLD
-        self.assertGreater((seen[1] & has[1])[208:].sum(), 3 * (seen[0] & has[0])[208:].sum())
+    def test_each_hail_core_on_a_radial_throws_its_own_spike(self):
+        one, rk, _, _ = spike_ray([(40.0, 66.0, 40.0, 3.0)])
+        two, _, _, _ = spike_ray([(40.0, 66.0, 40.0, 3.0), (90.0, 66.0, 40.0, 3.0)])
+        self.assertTrue(np.allclose(one["zh"][rk < 85.0], two["zh"][rk < 85.0], rtol=1e-4, atol=1e-6))
+        later = (rk > 90.0) & (rk < 100.0)
+        self.assertGreater(two["zh"][later].max(), 10.0 * one["zh"][later].max(), "the far core's own spike")
 
-    def test_the_spikes_velocity_is_the_cores_less_the_hails_fall_speed(self):
-        ray = np.full(400, -99.0)
-        ray[200:208] = 68.0
-        out = self._cut(ray[None, :])                 # the core moving away at 10 m/s
-        fall = rd.TBSS_FALL[0] + rd.TBSS_FALL[1] * (68.0 - rd.TBSS_MIN['S'])
-        self.assertAlmostEqual(float(out["VEL"][0, 215]), 10.0 - fall, delta=0.5)
+    def test_shorter_wavelengths_lose_the_spike_to_attenuation(self):
+        s = spike_ray([(40.0, 66.0, 40.0, 4.0)], "wsr88d")[0]["zh"].max()
+        x = spike_ray([(40.0, 66.0, 40.0, 4.0)], "dow")[0]["zh"].max()
+        self.assertGreater(10 * np.log10(s / x), 6.0)
 
-    def test_a_core_that_samples_at_60_dbz_throws_a_spike_seen_past_the_storm(self):
-        ray = np.full(400, -99.0)
-        ray[200:208] = 60.0                           # the run's hail cores read 57-62 dBZ (graupel_echo, the beam)
-        data = self._cut(ray[None, :])
-        ref, has = data["REF"].get(), data["_has"].get()
-        r_km = (2000.0 + np.arange(400) * 250.0) / 1000.0
-        seen = (ref >= rd.SENS_50KM + 20.0 * np.log10(r_km / 50.0) + rd.SNR_THRESHOLD) & has
-        self.assertGreaterEqual(seen[0, 208:].sum() * 0.25, 3.0, 'at least 3 km of it shows')
 
-    def test_rain_beyond_the_core_swamps_the_spike(self):
-        ray = np.full(400, -99.0)
-        ray[200:208] = 68.0
-        ray[208:240] = 45.0
-        data = self._cut(ray[None, :])
-        self.assertAlmostEqual(float(data["REF"][0, 212]), 45.0, delta=0.2)
-        self.assertAlmostEqual(float(data["ZDR"][0, 212]), 0.5, delta=0.1)
+class AttenuationTests(unittest.TestCase):
+    def test_shorter_wavelengths_attenuate_more_and_shadow_what_is_behind_a_core(self):
+        ng = 200
+        kdp = np.zeros((1, ng), np.float32)
+        ahi = np.zeros((1, ng), np.float32)
+        kdp[0, 80:100] = 2.0
+        ahi[0, 90:100] = 2.0
+        pia = {}
+        for lam in (0.1071, 0.0532, 0.0318):
+            h, d = rd.path_attenuation(cp.asarray(kdp) * (0.1071 / lam), cp.asarray(ahi), lam, 250.0)
+            h, d = h.get()[0], d.get()[0]
+            self.assertEqual(h[:80].max(), 0.0, "nothing lost in front of the core")
+            self.assertTrue(np.all(np.diff(h) >= -1e-6))
+            self.assertAlmostEqual(h[150], h[199], places=4)
+            self.assertGreater(d[150], 0.0)
+            pia[lam] = h[150]
+        self.assertTrue(pia[0.1071] < 1.5 < pia[0.0532] < pia[0.0318], pia)
+
+
+class AntennaTests(unittest.TestCase):
+    def test_sidelobes_follow_the_dish(self):
+        levels = {}
+        for kind in ("wsr88d", "tdwr", "cband", "dow"):
+            th, fh, fv, null = rd.antenna_pattern(kind)
+            levels[kind] = 20 * np.log10(np.abs(fh[th > null]).max())
+            off, wh, wv, wx = rd.antenna_sidelobes(kind)
+            self.assertTrue(np.all(np.abs(off) > null))
+            self.assertTrue(np.all(wx <= np.sqrt(wh * wv) + 1e-12), "the H-V correlation of the lobes, at most 1")
+            kh, _, _ = rd.sidelobe_kernels(kind, 720, 0.5, rd.BEAMWIDTH)
+            self.assertEqual(float(kh[0]), 0.0, "the main lobe is _beam_width's")
+        self.assertLess(levels["wsr88d"], -28.0)
+        self.assertTrue(levels["dow"] > levels["cband"] > levels["wsr88d"], levels)
+
+    def test_an_intense_core_shows_weakly_at_neighbouring_azimuths_with_its_velocity(self):
+        r = rd.Radar("DOW7", 35.3, -97.3, kind="dow")
+        cut = r.cuts[0]
+        nrad, ng = cut.nrad, 50
+        raw = cp.zeros((nrad, ng, rd.NCH), cp.float32)
+        raw[100, 20, 1] = raw[100, 20, 2] = 1.0e7          # 70 dBZ on one radial
+        raw[100, 20, 3] = 0.98e7
+        raw[100, 20, 4] = 1.0e7 * -25.0
+        raw[100, 20, 5] = 1.0e7 * 625.0
+        acc = cp.zeros_like(raw)
+        one = cp.ones((nrad, ng), cp.float32)
+        rd.add_azimuth_sidelobes(acc, raw, one, one, one, r, cut)
+        z = acc[:, 20, 1].get()
+        self.assertLess(float(z[100]), 1.0e-3, "its own radial: the main lobe, _beam_width's")
+        k = 103                                             # 1.5 deg off: the first sidelobe
+        self.assertTrue(10.0 < z[k] < 1.0e4, z[k])          # 10-40 dBZ out of a 70 dBZ core
+        self.assertGreater(z[k], 30.0 * z[115], "the far sidelobes are weaker")
+        self.assertAlmostEqual(float(acc[k, 20, 4] / acc[k, 20, 1]), -25.0, places=2)
+        self.assertLess(float(acc[k, 21, 1]), 1.0e-3, "other gates untouched")
+
+
+class PolarimetryTests(unittest.TestCase):
+    def test_tables_read_like_rain_snow_and_hail(self):
+        from arhtmodelviewer import polarimetry as pol
+        zdr = [pol.reading("rain", d)["zdr"] for d in (1.0, 2.0, 3.0)]
+        self.assertTrue(0.2 < zdr[0] < zdr[1] < zdr[2] < 3.5, zdr)
+        self.assertGreater(pol.reading("rain", 2.0)["rho"], 0.99)
+        dry, melting = pol.reading("snow", 4.0, 0.0), pol.reading("snow", 4.0, 0.5)
+        self.assertLess(melting["rho"], 0.95)
+        self.assertGreater(melting["zdr"], dry["zdr"] + 1.0)
+        self.assertGreater(pol.reading("rime", 5.0, 3000.0)["zdr"], 2.0, "small melting hail: big oblate drops")
+        self.assertLess(pol.reading("rime", 20.0, 0.0)["rho"], 0.92, "large tumbling hail decorrelates")
+
+    def _column(self, w=0.0, **species):
+        z = np.linspace(100.0, 10000.0, 40).astype("f")
+        T = (300.0 - 6.5e-3 * z).astype("f")
+        col = lambda a: cp.asarray(np.broadcast_to(np.asarray(a, "f")[:, None, None], (40, 1, 2)).copy())   # noqa: E731
+        zero = np.zeros(40, "f")
+        sp = tuple(col(species.get(n, zero)) for n in ("qr", "nr", "qs", "ns", "qg", "ng"))
+        dbz = species.get("dbz")
+        out = rd.polarimetric_fields(col(dbz) if dbz is not None else None, col(T), col(1.2 * np.exp(-z / 8500.0)),
+                                     sp, None, col(np.full(40, w)), cp.full((1, 2), (300.0 - 273.15) / 6.5e-3, cp.float32),
+                                     cp.asarray(z), None)
+        zh, zv, rz, kdp, vt, ahi, dh = (a[:, 0, 0].get() for a in out)
+        return z, 10 * np.log10(zh / zv), rz / np.sqrt(zh * zv), kdp, ahi, dh
+
+    def test_a_zdr_column_rises_into_an_updraft(self):
+        z, zdr, *_ = self._column(w=20.0, qr=np.full(40, 1e-3), nr=np.full(40, 2e3))
+        h0 = (300.0 - 273.15) / 6.5e-3
+        above = z > h0
+        self.assertGreater(zdr[above][3], zdr[above][0] + 0.3, "the small drops freeze first")
+
+    def test_hail_cores_grow_their_stones_and_a_trace_of_graupel_in_rain_does_not(self):
+        z, zdr, rho, kdp, ahi, dh = self._column(qg=np.full(40, 3e-3), ng=np.full(40, 50.0), dbz=np.full(40, 65.0))
+        self.assertGreater(dh[5], 15.0)
+        self.assertLess(rho[25], 0.96)
+        self.assertGreater(ahi[5], ahi[25], "wet hail attenuates more")
+        self.assertGreater(kdp[5], 1.0, "the KDP foot under melting hail")
+        z, zdr, rho, kdp, ahi, dh = self._column(qr=np.full(40, 2e-3), nr=np.full(40, 2e3), qg=np.full(40, 2e-5),
+                                                 ng=np.full(40, 50.0), dbz=np.full(40, 50.0))
+        self.assertGreater(rho[5], 0.98)
+        self.assertEqual(dh[5], 0.0)
+
+
+class SizeSortingTests(unittest.TestCase):
+    def test_the_inflow_edge_keeps_the_big_drops(self):
+        nz, ny, nx = 30, 8, 80
+        zh = np.linspace(50.0, 8000.0, nz)
+        qr = cp.zeros((nz, ny, nx), cp.float32)
+        qr[:, :, 20:50] = 1.5e-3
+        nr = cp.full((nz, ny, nx), 3.0e3, cp.float32)
+        rho = cp.full((nz, ny, nx), 1.1, cp.float32)
+        f = SimpleNamespace(uc=cp.full((nz, ny, nx), -15.0, cp.float32), vc=cp.zeros((nz, ny, nx), cp.float32),
+                            dx=1000.0)
+        env = SimpleNamespace(z_h=zh, storm_motion=(0.0, 0.0))
+        d0, ks = rd.rain_size_sorting(f, env, qr, nr, rho, cp.full((ny, nx), 3000.0, cp.float32))
+        low = d0[0, 4].get()
+        self.assertGreater(low[42], low[25] + 0.1, "near the east (upwind) edge only the big drops arrive")
+        self.assertEqual(float(low[10]), 0.0, "no rain there, nothing sorted")
 
 
 class SharpenEchoTests(unittest.TestCase):

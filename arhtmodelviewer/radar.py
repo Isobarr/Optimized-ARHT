@@ -2,9 +2,17 @@
 
 * Reflectivity is ArWen's own WRF ``refl10cm_hm`` (the Morrison scheme's
   10-cm reflectivity, with melting graupel/hail), interpolated in linear Z.
-* Fall speed, ZDR, rho_hv and KDP come from the Morrison moments (rain
-  number and mass give the drop size; rimed ice is hail-like with
-  morr_rimed_ice = 1): Rayleigh, exponential size distributions.
+* ZDR, rho_hv, KDP and fall speed come from the scheme's mass and number
+  (polarimetry.py): gamma rain, exponential snow and rimed ice, oblate
+  spheroids canted at random, the dielectric of water, ice, air and their
+  melting mixtures.  The rain's drop sizes are sorted by the storm-relative
+  wind on the way down (ZDR arcs), lofted rain freezes small drops first
+  (ZDR columns), melting snow makes the bright band, and rimed ice grows
+  into stones as big as the scheme's reflectivity asks (hail cores).
+* Along each radial: wavelength-dependent attenuation, two-way, of H and of
+  H - V (ZDR), with shadows behind heavy cores (strongest for a DOW's X
+  band); the antenna's sidelobes in azimuth and elevation, its own pattern
+  per radar; and three-body scatter spikes downrange of hail cores.
 * Beams follow the 4/3-earth model along great circles from the real site,
   are filled over the beam's depth (5 sub-beams) and width (the neighbouring
   radials), weighted by the two-way antenna pattern, and
@@ -23,6 +31,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from . import geo
+from .polarimetry import LAMBDA_S
 
 KE_RE = 4.0 / 3.0 * 6371000.0
 BEAMWIDTH = 0.95                     # deg (WSR-88D)
@@ -34,6 +43,8 @@ SUB_OFFSETS = (-0.5, -0.25, 0.0, 0.25, 0.5)
 # 1.39 for 1-degree ones.
 TWO_WAY = 8.0 * math.log(2.0)
 EFFECTIVE_BEAMWIDTH = {True: 1.02, False: 1.39}      # deg across azimuth, by super-resolution
+SL_MAX = 10                       # vertical sidelobe samples per gate (antenna_sidelobes)
+SIDELOBE_MIN_DBZ = 40.0           # echo weaker than this cannot show through a sidelobe 50+ dB down
 
 # Level II gate layout
 REF_FIRST, REF_GATE, REF_NGATES = 2125.0, 250.0, 1832       # to ~460 km
@@ -153,7 +164,7 @@ def _tdwr_cuts() -> list[Cut]:
 # a 2.4 m dish's 0.93-degree beam, dual polarization, two 250 kW transmitters.  Its tornado mode: full 360-degree
 # PPIs at 50 deg/s (7.2 s a sweep) with 0.5-degree radials and 75 m gates (VORTEX2's setting) to 60 km, 0.5 to 16
 # degrees in about 1.5 minutes.  Dual-PRF processing keeps the low PRF's ~75 km unambiguous range and unfolds the
-# velocities to an extended Nyquist.  No attenuation (the user's choice; real X band loses much behind heavy cores).
+# velocities to an extended Nyquist.  X band attenuates: heavy cores leave weak or empty wedges behind them.
 DOW_VCP = 81
 DOW_LAMBDA = 0.0318
 DOW_IDS = ("DOW6", "DOW7", "DOW8")
@@ -333,118 +344,156 @@ _SRC = r"""
 __device__ __forceinline__ float clampf(float x, float a, float b) { return fminf(fmaxf(x, a), b); }
 
 // ---------------------------------------------------------------------------
-// Per-cell radar fields from Morrison moments (Rayleigh, exponential PSDs).
-// in : dbz (ArWen refl10cm), T (K), rho (kg/m3), qr, nr, qs, ns, qg, ng (per kg)
-// out: zh (linear mm6/m3), zv (linear), rz (rho_hv * sqrt(zh zv): adds up over a beam to the
-//      mixture's rho_hv = sum(rho_i sqrt(zh_i zv_i)) / sqrt(sum zh_i * sum zv_i)), kdp (deg/km),
-//      vt (m/s, Z-weighted)
+// Per-cell radar fields from the species' mass and number (polarimetry.py's scattering tables: spheroids of each
+// size with their shapes, canting and dielectric factors, melting and freezing).
+// in : dbz (the scheme's 10-cm reflectivity, or null), T (K), rho (kg/m3), qr, nr, qs, ns, qg, ng (per kg),
+//      qc (cloud water per kg, or null), w (m/s at cell centres), h0 (each column's 0 C height, m), zlev (the
+//      levels' heights), d0r (the size-sorted rain's D0 (mm) on the lowest nks levels, 0 = the scheme's; or null)
+// out: zh, zv (linear mm6/m3), rz (rho_hv sqrt(zh zv): adds up over a beam to the mixture's rho_hv), kdp (deg/km at
+//      S band), vt (m/s, Z-weighted), ahi (hail's attenuation index, attenuation_coefficients), dh (the largest
+//      stones, mm; 0 where the echo is not hail's)
+__device__ void pol_lut(const float* tab, const float* pg, int np, float lnlo, float lnhi, float d0, float p, float* o)
+{
+    float fj = clampf((logf(fmaxf(d0, 1.0e-3f)) - lnlo) / (lnhi - lnlo) * (POL_ND0 - 1), 0.0f, POL_ND0 - 1.001f);
+    int j = (int)fj;
+    float tj = fj - j;
+    int k = 0;
+    float tk = 0.0f;
+    if (p >= pg[np - 1]) { k = np - 2; tk = 1.0f; }
+    else if (p > pg[0]) {
+        while (k < np - 2 && pg[k + 1] < p) ++k;
+        tk = (p - pg[k]) / (pg[k + 1] - pg[k]);
+    }
+    const float* a = tab + ((long long)k * POL_ND0 + j) * 4;
+    const float* b = a + POL_ND0 * 4;
+    for (int c = 0; c < 4; ++c) {
+        float lo = a[c] + (a[c + 4] - a[c]) * tj, hi = b[c] + (b[c + 4] - b[c]) * tj;
+        o[c] = lo + (hi - lo) * tk;
+    }
+}
+
 extern "C" __global__ void radar_fields(
     const float* dbz, const float* T, const float* rho,
     const float* qr, const float* nr, const float* qs, const float* ns,
-    const float* qg, const float* ng,
-    float* zh, float* zv, float* rz, float* kdp, float* vt, long long n)
+    const float* qg, const float* ng, const float* qc, const float* wv,
+    const float* h0, const float* zlev, const float* d0r, int nks, int nx, int ny,
+    const float* train, const float* tsnow, const float* trime,
+    float* zh, float* zv, float* rz, float* kdp, float* vt, float* ahi, float* dh, long long n)
 {
     long long id = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (id >= n) return;
-    // dbz == nullptr: no scheme reflectivity -- Z is the Rayleigh sum of the species below
+    long long nc = (long long)nx * ny;
+    int k = (int)(id / nc);
+    long long col = id % nc;
+    // dbz == nullptr: no scheme reflectivity -- Z is the species' own sum
     float Z = dbz ? ((dbz[id] > -30.0f) ? exp10f(0.1f * dbz[id]) : 0.0f) : -1.0f;
     float r = fmaxf(rho[id], 0.05f);
     float t = T[id];
     float dens = powf(1.2f / r, 0.4f);
-    // rain: N0 = Nv*lambda, lambda = (pi rho_w Nv / (rho q))^(1/3)
-    float zr = 0.0f, zdr_r = 1.0f, rh_r = 0.995f, vr = 0.0f, kd = 0.0f;
+    float above = zlev[k] - h0[col];                // m above the 0 C level (negative: below it)
+    float o[4];
+    // rain: gamma (mu = 2) holding the scheme's mass; its D0 from the scheme's number, or the size sorting's
+    float zr = 0.0f, zvr = 0.0f, zxr = 0.0f, kr = 0.0f, vr = 0.0f;
     float q = qr[id], nn = nr[id];
     if (q > 1.0e-6f && nn > 1.0f) {
         float nv = nn * r;
         float lam = cbrtf(PI_F * 1000.0f * nv / (r * q));
-        float lc = clampf(lam, 357.0f, 5.0e4f);       // Morrison's own bounds: mean diameter 20 um - 2.8 mm
-        if (lc != lam) { lam = lc; nv = lam * lam * lam * r * q / (PI_F * 1000.0f); }   // keep the mass
-        zr = 720.0f * nv / (lam * lam * lam * lam * lam * lam) * 1.0e18f;
-        // median volume diameter (mm) for ZDR: the moments spread as a gamma with shape 2 rather
-        // than an exponential (D0 = 1.45 x the mean-mass diameter, not 2.02x), at most 5 mm.
-        // Two-moment schemes over-sort rain (Dawson et al. 2014): taken as exponential, a few big
-        // drops read as D0 up to ~10 mm and ZDR 5+ dB across whole forward flanks, where real
-        // radars show 0.5-2.5 dB and 3-5 dB only in the arc
+        lam = clampf(lam, 357.0f, 5.0e4f);              // Morrison's own bounds: mean diameter 20 um - 2.8 mm
+        // two-moment schemes over-sort rain (Dawson et al. 2014): a few big drops would read as D0 up to ~10 mm and
+        // ZDR 5+ dB across whole forward flanks, so the scheme's own D0 is held to 5 mm; the sorting computed from
+        // the storm-relative winds (rain_size_sorting) takes its place where it brought the rain down
         float d0 = fminf(2.63f / lam * 1000.0f, 5.0f);
-        // invert Brandes et al. (2004): D0 = 0.717 + 1.479 Z - 0.725 Z^2 + 0.171 Z^3
-        float lo = 0.0f, hi = 5.5f;
-        for (int it = 0; it < 18; ++it) {
-            float m = 0.5f * (lo + hi);
-            float d = 0.717f + 1.479f * m - 0.725f * m * m + 0.171f * m * m * m;
-            if (d < d0) lo = m; else hi = m;
-        }
-        // light rain and drizzle still read 0.25-0.5 dB (real echo edges are blue-cyan, not grey ~0)
-        float zdb = (d0 < 0.717f) ? 0.25f + 0.25f * d0 / 0.717f : fmaxf(0.5f * (lo + hi), 0.5f);
-        zdr_r = exp10f(0.1f * zdb);
-        rh_r = 0.997f - 0.010f * clampf((d0 - 2.0f) / 3.0f, 0.0f, 1.0f);
-        float x = lam / (lam + 600.0f);
+        if (d0r && k < nks && d0r[id] > 0.0f) d0 = clampf(d0r[id], 0.15f, 5.5f);
+        float W = r * q * 1000.0f;                      // g/m3
+        float L = 5.67f / d0;                           // 1/mm
+        float L2 = L * L;
+        float N0 = W * L2 * L2 * L2 / 0.0628319f;        // per m3 per mm^3: pi/6 x 1e-3 g/mm3 x Gamma(6)
+        // supercooled: lofted drops freeze in a time growing as D^2 (zeta: e-folds of a 1 mm drop since the 0 C level,
+        // lofted at the updraft's speed, at least 3 m/s: liquid the scheme keeps outside updrafts is not all old)
+        float zeta = 0.0f;
+        if (above > 0.0f) zeta = clampf(above / fmaxf(wv ? wv[id] : 0.0f, 3.0f) * (273.15f - t) / 33.0f, 0.0f, 30.0f);
+        pol_lut(train, RAIN_P, RAIN_NP, RAIN_LO, RAIN_HI, d0, zeta, o);
+        float s7 = N0 * powf(d0, 9.0f), s4 = N0 * powf(d0, 6.0f);
+        zr = o[0] * s7; zvr = o[1] * s7; zxr = o[2] * s7; kr = o[3] * s4;
+        float lx = 1000.0f * L / 2.154f;                // the exponential's slope (1/m) for the fall speed below
+        float x = lx / (lx + 600.0f);
         float x2 = x * x;
-        vr = (9.65f - 10.3f * x2 * x2 * x2 * x) * dens;          // Z-weighted
-        float vm = (9.65f - 10.3f * x2 * x2) * dens;             // mass-weighted
-        float R = 3600.0f * r * q * vm;                          // mm/h
-        kd = powf(R / 44.0f, 1.0f / 0.822f);
+        vr = (9.65f - 10.3f * x2 * x2 * x2 * x) * dens;                        // Z-weighted
     }
-    // snow (rho_s = 100, D^3 mass), dry: |K|^2 0.176/0.93 and density scaling
-    float zs = 0.0f;
+    // snow: exponential aggregates (rho_s = 100), melting through MELT_LAYER below the 0 C level: the bright band
+    float zs = 0.0f, zvs = 0.0f, zxs = 0.0f, ks = 0.0f;
     q = qs[id]; nn = ns[id];
     if (q > 1.0e-6f && nn > 1.0f) {
         float nv = nn * r;
         float lam = cbrtf(PI_F * 100.0f * nv / (r * q));
         float lc = clampf(lam, 300.0f, 2.0e4f);
         if (lc != lam) { lam = lc; nv = lam * lam * lam * r * q / (PI_F * 100.0f); }
-        zs = 0.224f * 0.0119f * 720.0f * nv / powf(lam, 6.0f) * 1.0e18f;
-        if (t > 273.15f) zs *= 4.0f;   // melting snow: bright band
+        float Lm = lam / 1000.0f, d0 = 3.67f / Lm, N0 = nv * Lm;
+        float fm = above < 0.0f ? clampf(-above / MELT_LAYER, 0.0f, 1.0f) : 0.0f;
+        pol_lut(tsnow, SNOW_P, SNOW_NP, SNOW_LO, SNOW_HI, d0, fm, o);
+        float s7 = N0 * powf(d0, 7.0f);
+        zs = o[0] * s7; zvs = o[1] * s7; zxs = o[2] * s7; ks = o[3] * N0 * powf(d0, 4.0f);
     }
-    // hail-like rimed ice (rho 900, v = 114.5 D^0.5)
-    float zg = 0.0f, vg = 0.0f, d0g = 0.0f;
+    // graupel and hail: exponential, melting below the 0 C level, wet growth above it where the supercooled water
+    // passes the Schumann-Ludlam limit (more of it the colder: ~1 g/m3 at -3 C, 5 at -20 C)
+    float zg = 0.0f, zvg = 0.0f, zxg = 0.0f, kg = 0.0f, vg = 0.0f, Lg = 0.0f, N0g = 0.0f, dzg = 0.0f, Lg0 = 0.0f;
     q = qg[id]; nn = ng[id];
     if (q > 1.0e-6f && nn > 1.0e-3f) {
         float nv = nn * r;
         float lam = cbrtf(PI_F * 900.0f * nv / (r * q));
         float lc = clampf(lam, 100.0f, 2.0e4f);
         if (lc != lam) { lam = lc; nv = lam * lam * lam * r * q / (PI_F * 900.0f); }
-        d0g = 3.67f / lam * 1000.0f;                  // median volume diameter (mm)
-        float wet = (t > 273.15f) ? 1.0f : 0.0f;
-        float kfac = wet > 0.0f ? 0.81f : 0.224f * 0.963f;
-        zg = kfac * 720.0f * nv / powf(lam, 6.0f) * 1.0e18f;
-        zg = fminf(zg, 1.0e7f);      // Rayleigh overstates big hail at S band: ~70 dBZ at most
-        vg = 114.5f * 1.0587f * sqrtf(7.0f) / sqrtf(lam) * sqrtf(1.2f / r);   // ~ a G(7.5)/G(7) lam^-0.5
+        Lg0 = Lg = lam / 1000.0f;
+        N0g = nv * Lg;
+        if (above < 0.0f) dzg = -above;
+        else {
+            float lwc = (qr[id] + (qc ? qc[id] : 0.0f)) * r * 1000.0f;
+            float crit = 0.3f + 0.25f * (273.15f - t);
+            dzg = WETGROW_DZ * clampf((lwc - crit) / crit, 0.0f, 1.0f);
+        }
+        float d0 = 3.67f / Lg;
+        pol_lut(trime, RIME_P, RIME_NP, RIME_LO, RIME_HI, d0, dzg, o);
+        float s7 = N0g * powf(d0, 7.0f);
+        zg = o[0] * s7; zvg = o[1] * s7; zxg = o[2] * s7; kg = o[3] * N0g * powf(d0, 4.0f);
     }
     float zsum = zr + zs + zg;
+    // the scheme's own Z above the species' sum where there is rimed ice: its graupel and hail are bigger than the
+    // fixed-intercept guess (Thompson's, by ~10 dB in cores).  The rimed ice's distribution is widened to bigger
+    // stones (fewer of them, the same mass: lambda as Z^(-1/3)) until it holds its share of the excess -- its share
+    // of the precipitation's mass: a trace of graupel in rain is not a hail core -- so a hail core's ZDR, rho_hv and
+    // KDP are those of stones that big, and the largest of them (dh) are what the TBSS sees
+    float mg = qg[id] / fmaxf(qr[id] + qs[id] + qg[id], 1.0e-9f);
+    if (zg > 0.0f && Z > zsum && mg > 0.05f) {
+        float zt = zg + (Z - zsum) * mg;
+        for (int it = 0; it < 3; ++it) {
+            Lg = fmaxf(Lg * cbrtf(zg / zt), 3.67f / RIME_DMAX);
+            float d0 = 3.67f / Lg, N0 = N0g * powf(Lg / Lg0, 4.0f);
+            pol_lut(trime, RIME_P, RIME_NP, RIME_LO, RIME_HI, d0, dzg, o);
+            float s7 = N0 * powf(d0, 7.0f);
+            zg = o[0] * s7; zvg = o[1] * s7; zxg = o[2] * s7; kg = o[3] * N0 * powf(d0, 4.0f);
+        }
+        float f = zt / fmaxf(zg, 1.0e-12f);             // exactly the excess: the scheme's Z
+        zg = zt; zvg *= f; zxg *= f; kg *= f;
+        zsum = zr + zs + zg;
+    }
     if (Z < 0.0f) Z = zsum;
     if (Z <= 0.0f || zsum <= 0.0f) {
-        zh[id] = Z; zv[id] = Z; rz[id] = 0.99f * Z; kdp[id] = kd; vt[id] = 0.0f;
+        zh[id] = Z; zv[id] = Z; rz[id] = 0.99f * Z; kdp[id] = kr + ks + kg; vt[id] = 0.0f; ahi[id] = 0.0f; dh[id] = 0.0f;
         return;
     }
-    // the scheme's own Z above the species' sum where there is rimed ice: its graupel and hail are
-    // bigger than the fixed-intercept guess (Thompson's, by ~10 dB in cores), so the excess is theirs
-    // and hail cores keep their low rho_hv and ZDR instead of reading as rain
-    if (zg > 0.0f && Z > zsum) { zg += Z - zsum; zsum = Z; }
-    // ArWen's Z sets the magnitude; the species mix sets ZDR / rho_hv / fall speed
-    float fr = zr / zsum, fs = zs / zsum, fg = zg / zsum;
-    bool melt = t > 273.15f;
-    float zdr_s = exp10f(0.1f * (melt ? 1.5f : 0.25f));
-    float rh_s = melt ? 0.93f : 0.99f;                          // bright band / dry aggregates
-    // hail at S band (Ryzhkov et al. 2013; Kumjian 2013): small graupel and hail ~0.98, large hail
-    // tumbles (ZDR ~0, slightly negative when big) and decorrelates (rho_hv 0.85-0.92); melting hail
-    // under ~1 cm wears a water torus that makes it oblate (ZDR 2-3 dB) and lowers rho_hv further
-    float big = clampf((d0g - 5.0f) / 20.0f, 0.0f, 1.0f);     // 5 mm .. 25 mm
-    // ... and hail as big as the echo says: a rimed-ice core past 52 dBZ is large hail by 65
-    big = fmaxf(big, clampf((10.0f * log10f(Z) - 52.0f) / 13.0f, 0.0f, 1.0f) * fminf(1.0f, 2.0f * fg));
-    float zdb_g = melt ? 2.5f - 2.2f * fmaxf(clampf((d0g - 6.0f) / 14.0f, 0.0f, 1.0f), big)
-                       : 0.2f - 0.4f * clampf((d0g - 10.0f) / 20.0f, 0.0f, 1.0f);
-    float zdr_g = exp10f(0.1f * zdb_g);
-    float rh_g = melt ? 0.97f - 0.10f * big : 0.985f - 0.07f * big;
-    // the mixture: rho_hv of species with different ZDR is below their own (no fudge factor)
-    float zvr = fr / zdr_r + fs / zdr_s + fg / zdr_g;           // Zv / Zh
-    float cross = fr * rh_r * rsqrtf(zdr_r) + fs * rh_s * rsqrtf(zdr_s) + fg * rh_g * rsqrtf(zdr_g);
+    if (zg > 0.0f) vg = 114.5f * 1.0587f * sqrtf(7.0f) / sqrtf(Lg * 1000.0f) * sqrtf(1.2f / r);   // ~ G(7.5)/G(7) lam^-0.5
+    // the scheme's Z sets the magnitude; the species' mix sets ZDR, rho_hv and the fall speed
+    float s = Z / zsum;
     zh[id] = Z;
-    zv[id] = Z * zvr;
-    rz[id] = Z * cross;                                         // rho_hv * sqrt(zh zv) of the mix
-    kdp[id] = kd;
-    vt[id] = fr * vr + fs * 1.0f * dens + fg * vg;
+    zv[id] = (zvr + zvs + zvg) * s;
+    rz[id] = (zxr + zxs + zxg) * s;
+    kdp[id] = kr + ks + kg;                             // the species' own: KDP follows their mass, not Z
+    vt[id] = (zr * vr + zs * 1.0f * dens + zg * vg) / zsum;
+    float fg = zg / zsum, zgs = zg * s;
+    ahi[id] = (zgs > 1.0e3f) ? powf(zgs * 1.0e-6f, 0.6f) * (0.3f + 0.7f * clampf(dzg / 1500.0f, 0.0f, 1.0f)) : 0.0f;
+    float nt = (zg > 0.0f) ? N0g * powf(Lg / Lg0, 4.0f) / Lg : 0.0f;    // stones per m3
+    dh[id] = (fg > 0.2f && nt > HAIL_NMIN) ? fminf(logf(nt / HAIL_NMIN) / Lg, 150.0f) : 0.0f;
 }
-
 // ---------------------------------------------------------------------------
 // Sample one sweep from one patch.  Gate (ray, gate) at range r0 + g*dr.
 struct SweepArgs {
@@ -468,6 +517,9 @@ struct SweepArgs {
     float gx0, gy0, gdx;           // terrain raster around the radar (beam_block): first cell centre (world m), spacing
     int gn;                        // its cells a side (0: flat ground)
     int hole;                      // draw the tornadoes' weak-echo holes (vortex_hole): DOWs only
+    int nsl;                       // the antenna's vertical sidelobes sampled (antenna_sidelobes): elevation offsets
+    float sloff[SL_MAX];           // (beamwidths) and their two-way weights for H, V and the H-V correlation, against
+    float slh[SL_MAX], slv[SL_MAX], slx[SL_MAX];   // a main-beam sub-beam's 1 on its axis
 };
 
 __device__ __forceinline__ float lerp(float a, float b, float t) { return a + (b - a) * t; }
@@ -617,12 +669,24 @@ __device__ float tri(const float* f, int nx, int ny, int i, int j, int k, float 
 // the model's cells the echo is interpolated in dB, as its values span powers of ten.  Interpolated
 // as power, a 60 dBZ cell next to a 20 dBZ one reads 57 dBZ halfway: every echo swelled by about half a
 // cell on each side, hooks blunted and inflow notches filled.  The beam still adds up power.
-// One azimuth of a gate's beam (sample_sweep), its share of the beam across azimuth ``wm``, added to the gate's sums o
+// The level a height falls on (k, and tk toward k + 1) on the flat levels zh_h
+__device__ __forceinline__ void level_at(const float* zh_h, int nz, float h, int* k, float* tk)
+{
+    if (h <= zh_h[0]) { *k = 0; *tk = 0.0f; return; }
+    if (h >= zh_h[nz - 1]) { *k = nz - 1; *tk = 0.0f; return; }
+    int lo = 0, hi = nz - 1;
+    while (hi - lo > 1) { int m = (lo + hi) >> 1; if (zh_h[m] <= h) lo = m; else hi = m; }
+    *k = lo; *tk = (h - zh_h[lo]) / (zh_h[lo + 1] - zh_h[lo]);
+}
+
+// One azimuth of a gate's beam (sample_sweep), its share of the beam across azimuth ``wm``, added to the gate's sums o.
+// ``sl``: this azimuth also samples the antenna's vertical sidelobes (SweepArgs.sloff): what an intense core above or
+// below the beam sends back through them, into the sums' sidelobe channels (o[12..16])
 __device__ void sample_at(
     const SweepArgs& a, const float* zh_h, const float* lzh, const float* lzv, const float* lrz,
     const float* kdp, const float* vt, const float* uc, const float* vc, const float* wc,
-    const float* tke, const float* vort, const float* vtab, const float* hg, unsigned int blocked,
-    float R, float az, float wm, float* o)
+    const float* tke, const float* ahi, const float* dh, const float* vort, const float* vtab, const float* hg,
+    unsigned int blocked, float R, float az, float wm, bool sl, float* o)
 {
     GatePos gp = gate_pos(a, R, az);
     float s = gp.s, lat = gp.lat, dlon = gp.dlon, th = gp.th, x = gp.x, y = gp.y;
@@ -653,15 +717,8 @@ __device__ void sample_at(
         float hm = sqrtf(R * R + KE * KE + 2.0f * R * KE * sinf(el)) - KE + a.h0;
         if (hm < hgr || hm > a.ztop) continue;            // below ground / above the model
         float h = hg ? (hm - hgr) / (1.0f - hgr / a.ztop) : hm;
-        // vertical index
-        int k = 0; float tk = 0.0f;
-        if (h <= zh_h[0]) { k = 0; tk = 0.0f; }
-        else if (h >= zh_h[a.nz - 1]) { k = a.nz - 1; tk = 0.0f; }
-        else {
-            int lo = 0, hi = a.nz - 1;
-            while (hi - lo > 1) { int m = (lo + hi) >> 1; if (zh_h[m] <= h) lo = m; else hi = m; }
-            k = lo; tk = (h - zh_h[lo]) / (zh_h[lo + 1] - zh_h[lo]);
-        }
+        int k; float tk;
+        level_at(zh_h, a.nz, h, &k, &tk);
         o[0] += wgt;                                   // this gate is inside a patch
         float lz = tri(lzh, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz);
         float Za = clear_air(a.ca_z0, a.ca_top, h, x, y);
@@ -694,15 +751,41 @@ __device__ void sample_at(
         // the clear air's own radial wind, weighted through the boundary layer: what the
         // contamination layer's insects carry (add_contamination)
         o[8] += wa; o[9] += wa * va;
+        // what the path loses to hail (attenuation_coefficients), and the hail's size, weighted by its echo (the TBSS)
+        o[10] += wgt * tri(ahi, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz);
+        if (Z > 0.0f) o[11] += wz * tri(dh, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz);
+    }
+    if (!sl) return;
+    for (int q = 0; q < a.nsl; ++q) {
+        float el = a.elev + a.sloff[q] * a.bw;
+        float hm = sqrtf(R * R + KE * KE + 2.0f * R * KE * sinf(el)) - KE + a.h0;
+        if (hm < hgr || hm > a.ztop) continue;            // into the ground: its clutter is add_contamination's
+        float h = hg ? (hm - hgr) / (1.0f - hgr / a.ztop) : hm;
+        int k; float tk;
+        level_at(zh_h, a.nz, h, &k, &tk);
+        float lz = tri(lzh, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz);
+        if (lz < LZ_SIDELOBE) continue;                   // too weak to show 50+ dB down
+        float Z = expf(lz);
+        float Zv = expf(tri(lzv, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz));
+        float rZ = expf(tri(lrz, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz));
+        float u = tri(uc, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz);
+        float v = tri(vc, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz);
+        float w = tri(wc, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz);
+        float v_t = tri(vt, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz);
+        float e2 = el + s / KE;
+        float vr = (u * sa + v * ca) * cosf(e2) + (w - v_t) * sinf(e2);
+        float wz = a.slh[q] * Z;
+        o[12] += wz; o[13] += a.slv[q] * Zv; o[14] += a.slx[q] * rZ; o[15] += wz * vr; o[16] += wz * vr * vr;
     }
 }
 
 extern "C" __global__ void sample_sweep(
     SweepArgs a, const float* zh_h, const float* lzh, const float* lzv, const float* lrz,
     const float* kdp, const float* vt, const float* uc, const float* vc, const float* wc,
-    const float* tke, const float* vort, const float* vtab,
+    const float* tke, const float* ahi, const float* dh, const float* vort, const float* vtab,
     const float* hg, const unsigned char* blk,   // over terrain: the patch's ground (m above the model's zero), beam_block's
-    float* acc)   // per gate: [wsum_all, Zsum, Zvsum, rZsum, VZ, V2Z, kdp*w, tkeZ, air weight, air VR]
+    float* acc)   // per gate, NCH sums: [wsum_all, Zsum, Zvsum, rZsum, VZ, V2Z, kdp*w, tkeZ, air weight, air VR,
+                  // hail attenuation*w, hail size*Z, the vertical sidelobes' Zh, Zv, rZ, VZ, V2Z]
 {
     long long id = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long n = (long long)a.nrad * a.ngate;
@@ -712,7 +795,7 @@ extern "C" __global__ void sample_sweep(
     float az = a.az0 + ray * a.daz;
     // centre beam: ground distance, gate lat/lon (great circle on R) and world metres (Lambert)
     unsigned int blocked = blk ? blk[id] : 0u;
-    float* o = acc + id * 10;
+    float* o = acc + id * NCH;
     // Across the radial's own width the beam is sampled at SUBAZ azimuths (a cell of the patch or a tornado's core
     // apart, at most SUBAZ_MAX), each weighed by the antenna's two-way pattern: one line down the beam's centre
     // caught a nest's or a tornado's small core whole on one radial and missed it on the next -- a couplet
@@ -735,8 +818,8 @@ extern "C" __global__ void sample_sweep(
     for (int m = 0; m < nsub; ++m) {
         float off = ((m + 0.5f) / nsub - 0.5f) * a.daz;
         float q = off / a.bw;
-        sample_at(a, zh_h, lzh, lzv, lrz, kdp, vt, uc, vc, wc, tke, vort, vtab, hg, blocked,
-                  R, az + off, expf(-TWO_WAY * q * q) / wt, o);
+        sample_at(a, zh_h, lzh, lzv, lrz, kdp, vt, uc, vc, wc, tke, ahi, dh, vort, vtab, hg, blocked,
+                  R, az + off, expf(-TWO_WAY * q * q) / wt, m == nsub / 2, o);
     }
 }
 """
@@ -750,6 +833,8 @@ def _sweep_struct_dtype():
         ("x0", "f4"), ("y0", "f4"), ("dx", "f4"), ("nx", "i4"), ("ny", "i4"), ("nz", "i4"),
         ("ztop", "f4"), ("nvort", "i4"), ("nvk", "i4"), ("nvr", "i4"), ("ca_z0", "f4"), ("ca_top", "f4"), ("bw", "f4"),
         ("gx0", "f4"), ("gy0", "f4"), ("gdx", "f4"), ("gn", "i4"), ("hole", "i4"),
+        ("nsl", "i4"), ("sloff", "f4", (SL_MAX,)), ("slh", "f4", (SL_MAX,)), ("slv", "f4", (SL_MAX,)),
+        ("slx", "f4", (SL_MAX,)),
     ], align=True)
 
 
@@ -784,21 +869,51 @@ HOLE_DB = (8.0, 22.0)              # dB deep on its axis: a 35 m/s tornado .. 80
 # beam reads, instead of a 170 kt gate on one radial and nothing on the next.
 SUBAZ_SPACING = 2.0           # a grid's smallest features are ~4 cells across: 2 samples on each (one on a coarse
 SUBAZ_MAX = 8                 # grid's radial out to its range limit, so a whole-domain sweep costs no more)
+NCH = 17                      # sums per gate (sample_sweep)
+# The species' states the polarimetric tables read (polarimetry.py): the melting layer's depth for snow (fully melted
+# this far below the 0 C level: a +3 C wet-bulb at a typical lapse rate), the water coat wet growth gives graupel and
+# hail (as that of stones fallen this far below the 0 C level, WETGROW_DZ at twice the Schumann-Ludlam water), the
+# largest median size rimed ice is widened to (mm), and the rarest stones counted for the largest size (per m3)
+MELT_LAYER = 500.0            # m
+WETGROW_DZ = 1500.0           # m
+RIME_DMAX = 60.0              # mm
+HAIL_NMIN = 1.0e-3            # per m3
 
 
 def _module():
     import cupy as cp
     if "m" not in _MOD:
+        from . import polarimetry as pol
         src = ("#define KE %.1ff\n#define BW %.8ff\n#define TWO_WAY %.6ff\n#define LZ_MIN %.6ff\n"
                "#define HOLE_R %.3ff\n#define HOLE_DB0 %.2ff\n#define HOLE_DB1 %.2ff\n"
                "#define SUBAZ_SPACING %.3ff\n#define SUBAZ_MAX %d\n#define TVS_ALOFT %.3ff\n"
                "#define TC_FRAC %.3ff\n#define TC_CORE_X %.3ff\n#define TC_DECAY %.3ff\n"
+               "#define NCH %d\n#define SL_MAX %d\n#define LZ_SIDELOBE %.4ff\n"
+               "#define MELT_LAYER %.1ff\n#define WETGROW_DZ %.1ff\n#define RIME_DMAX %.1ff\n#define HAIL_NMIN %.3ef\n"
                "__constant__ float SUBOFF[5] = {%s};\n"
                % (KE_RE, math.radians(BEAMWIDTH), TWO_WAY, math.log(Z_FLOOR) + 0.01, HOLE_R, HOLE_DB[0], HOLE_DB[1],
                   SUBAZ_SPACING, SUBAZ_MAX, TVS_ALOFT, TC_FRAC, TC_CORE_X, TC_DECAY,
-                  ", ".join(f"{o:.3f}f" for o in SUB_OFFSETS))) + _SRC
-        _MOD["m"] = cp.RawModule(code=src, options=("--std=c++14", "--use_fast_math"))
+                  NCH, SL_MAX, math.log(10.0 ** (0.1 * SIDELOBE_MIN_DBZ)),
+                  MELT_LAYER, WETGROW_DZ, RIME_DMAX, HAIL_NMIN,
+                  ", ".join(f"{o:.3f}f" for o in SUB_OFFSETS)))
+        src += "#define POL_ND0 %d\n" % pol.N_D0
+        for name, key in (("RAIN", "rain"), ("SNOW", "snow"), ("RIME", "rime")):
+            lo, hi = pol.D0_RANGE[key]
+            st = pol.STATES[key]
+            src += ("#define %s_NP %d\n#define %s_LO %.7ff\n#define %s_HI %.7ff\n__constant__ float %s_P[%d] = {%s};\n"
+                    % (name, len(st), name, math.log(lo), name, math.log(hi), name, len(st),
+                       ", ".join(f"{float(v):.6f}f" for v in st)))
+        _MOD["m"] = cp.RawModule(code=src + _SRC, options=("--std=c++14", "--use_fast_math"))
     return _MOD["m"]
+
+
+def _pol_tables():
+    """The species' scattering tables on the device (polarimetry.table): rain, snow, rimed ice."""
+    import cupy as cp
+    if "pol" not in _MOD:
+        from . import polarimetry as pol
+        _MOD["pol"] = tuple(cp.asarray(pol.table(s).ravel(), dtype=cp.float32) for s in ("rain", "snow", "rime"))
+    return _MOD["pol"]
 
 
 def _launch(name, n, args, tpb=256):
@@ -1003,6 +1118,22 @@ def wet_rimed_ice(dbz, qg, ng, T, rho, hail: bool, below_melt_only: bool = False
     return cp.ascontiguousarray(out, dtype=cp.float32)
 
 
+def polarimetric_fields(dbz, T, rho, species, qc, w, h0, z_h, d0r=None) -> tuple:
+    """radar_fields on one grid: (zh, zv, rz, kdp, vt, ahi, dh), each (nz, ny, nx) float32.  ``species``: (qr, nr, qs,
+    ns, qg, ng) per kg; ``dbz``: the scheme's reflectivity or None; ``qc``: cloud water or None; ``w``: vertical wind
+    at the cells; ``h0``: each column's 0 C height; ``d0r``: rain_size_sorting's (D0, levels) or None."""
+    import cupy as cp
+    nz, ny, nx = T.shape
+    f32 = lambda a: cp.ascontiguousarray(a, dtype=cp.float32)      # noqa: E731
+    out = tuple(cp.empty((nz, ny, nx), cp.float32) for _ in range(7))
+    n = nz * ny * nx
+    _launch("radar_fields", n, (f32(dbz) if dbz is not None else np.intp(0), f32(T), f32(rho), *(f32(a) for a in species),
+                                f32(qc) if qc is not None else np.intp(0), f32(w), f32(h0), f32(z_h),
+                                d0r[0] if d0r is not None else np.intp(0), np.int32(d0r[1] if d0r else 0),
+                                np.int32(nx), np.int32(ny), *_pol_tables(), *out, np.int64(n)))
+    return out
+
+
 class PatchRadarFields:
     """Radar-ready fields of one patch at one moment (linear Z etc., and their logs for sample_sweep).
 
@@ -1029,7 +1160,7 @@ class PatchRadarFields:
         if mp == 10:
             species = (st.qr, st.nr, st.qs, st.ns, st.qg, st.ng)
         else:
-            # the fixed-intercept species below only set the mix for ZDR / rho_hv / fall speed
+            # the scheme's reflectivity sets the magnitude; these species' mass and number set ZDR, rho_hv, KDP
             species = radar_species(st, mp, T, rho)
         # a scheme with its own hail (Milbrandt-Yau, NSSL): the largest stone at the ground per column (hail.py)
         qh = getattr(st, "qh", None)
@@ -1038,18 +1169,6 @@ class PatchRadarFields:
         if qh is not None and nh is not None:
             from .hail import scheme_dmax
             self.hail_d = scheme_dmax(qh, nh, rho, env.z_h, cp)
-        shp = (nz, ny, nx)
-        self.zh = cp.empty(shp, cp.float32)
-        self.zv = cp.empty(shp, cp.float32)
-        self.rz = cp.empty(shp, cp.float32)
-        self.kdp = cp.empty(shp, cp.float32)
-        self.vt = cp.empty(shp, cp.float32)
-        n = nz * ny * nx
-        _launch("radar_fields", n, (dbz if dbz is not None else np.intp(0), T, rho, *species,
-                                    self.zh, self.zv, self.rz, self.kdp, self.vt, np.int64(n)))
-        if dbz is None:
-            dbz = cp.where(self.zh > 1.0e-3, 10.0 * cp.log10(cp.maximum(self.zh, 1.0e-3)), -35.0).astype(cp.float32)
-        self.dbz = dbz
         mx, my = env.motion                          # ground-relative winds on a moving grid
         self.uc = cp.ascontiguousarray(0.5 * (st.u[:, :, :-1] + st.u[:, :, 1:]) + mx)
         self.vc = cp.ascontiguousarray(0.5 * (st.v[:, :-1, :] + st.v[:, 1:, :]) + my)
@@ -1059,6 +1178,16 @@ class PatchRadarFields:
         self.z_h = env.column_device("z_h") if hasattr(env, "column_device") else cp.asarray(
             env.z_h, dtype=cp.float32)
         self.ztop = float(env.z_w[-1])
+        h0 = freezing_height(T, self.z_h)
+        # the rain's sizes sorted by the storm-relative winds on the way down (the ZDR arc): storm-scale grids only
+        d0r = rain_size_sorting(self, env, species[0], species[1], rho, h0) if self.dx >= FEATURE_MIN_DX else None
+        # zh, zv, rz, kdp, vt, and ahi (hail's attenuation index) and dh (the largest stones, mm: the TBSS's hail)
+        (self.zh, self.zv, self.rz, self.kdp, self.vt, self.ahi, self.dh) = polarimetric_fields(
+            dbz, T, rho, species, getattr(st, "qc", None), self.wc, h0, self.z_h, d0r)
+        del d0r
+        if dbz is None:
+            dbz = cp.where(self.zh > 1.0e-3, 10.0 * cp.log10(cp.maximum(self.zh, 1.0e-3)), -35.0).astype(cp.float32)
+        self.dbz = dbz
         # over terrain: each column's ground (m above the model's zero), its levels squeezed over it (sample_sweep)
         self.hgt = (cp.ascontiguousarray(st.ht, dtype=cp.float32)
                     if getattr(env, "terrain", None) is not None else None)
@@ -1078,7 +1207,6 @@ class PatchRadarFields:
         if self.dx >= FEATURE_MIN_DX:
             self.vrot = lowlevel_vrot(self.uc, self.vc, env.z_h, self.dx, self.cyc)
             add_fine_lines(self, env, (patch.id * 7919 + int(getattr(env, "clock", 0.0))) & 0x7FFFFFFF)
-            add_zdr_arc(self, env, (patch.id * 6271 + int(getattr(env, "clock", 0.0))) & 0x7FFFFFFF)
             add_v_notch(self, env)
         else:
             self.vrot = None
@@ -1215,6 +1343,8 @@ def _crossfade(f: "PatchRadarFields", over, own) -> None:
     for a in (f.lzh, f.lzv, f.lrz):
         a[...] = cp.maximum(a + lw, floor)
     f.kdp *= w.astype(f.kdp.dtype)[None]
+    if getattr(f, "ahi", None) is not None:
+        f.ahi *= w.astype(f.ahi.dtype)[None]
 
 
 # Outflow boundaries as a radar sees them: a faint, noisy fine line (FINE_DBZ) along a cold pool's
@@ -1281,111 +1411,94 @@ def add_fine_lines(f: "PatchRadarFields", env, seed: int) -> None:
     f.rz[:kt] += 0.6 * add / math.sqrt(2.0)
 
 
-# The ZDR arc (Kumjian & Ryzhkov 2008, 2009; Dawson et al. 2015): along the inflow edge of a supercell's forward
-# flank, from the hook downstream, the storm-relative inflow sorts the rain so only a few big drops fall there --
-# ZDR 3-5+ dB in modest (25-50 dBZ) echo, with high CC, in the lowest 1-3 km; stronger the more low-level
-# helicity the storm ingests.  The grid's own drop sorting cannot be trusted for it (two-moment schemes over-sort
-# everywhere; radar_fields caps D0, which left no arc at all: 0.5 deg ZDR topped out near 2.8 dB), so it is
-# added where a storm has one: a rotating low-level updraft (ARC_VROT) with its rear-flank downdraft's outflow
-# developing or under way next to it (ARC_RFD: theta' near the ground) -- no RFD, no arc.
-ARC_VROT = (4.0, 10.0)        # m/s of low-level rotation (lowlevel_vrot): none .. full (a 500 m grid's strong
-                              # supercell reads 6-8 m/s here; its 2-5 km UH 1000-2000)
-ARC_UPDRAFT = 2.0             # m/s at ~1 km near it
-ARC_RFD = (-0.5, -2.5)        # K: the coldest theta' within ARC_RFD_KM at the ground: none .. full
-ARC_RFD_KM = 8.0
-ARC_REACH = (2000.0, 22000.0) # m from the circulation: full from the first, faded out by the second
-ARC_DBZ = (18.0, 25.0, 50.0, 56.0)   # dBZ: in from the first, full 25-50, out by the last (no arc in the hail)
-ARC_GRAD = 1.0                # dB/km falling toward the inflow: full edge
-ARC_ZDR = (2.2, 4.6)          # dB: the arc's ZDR, weakest .. strongest (5-6 right by the hook, ARC_HOOK)
-ARC_WIDTH = 3500.0           # m: the band's half width across the edge (real arcs are 5-10 km wide)
-ARC_HOOK = 5000.0            # m from the circulation: the arc's strongest, up to +1 dB
-ARC_TOP = (1500.0, 3000.0)    # m: full below, none above
-ARC_MAX = 4                   # circulations per patch
+def freezing_height(T, z_h):
+    """Each column's 0 C height (m, on the flat levels z_h): where the temperature first falls below freezing going
+    up, interpolated between the levels; the lowest level's height where it is below freezing at the ground."""
+    import cupy as cp
+    z = cp.asarray(z_h, dtype=cp.float32)
+    cold = T < 273.15
+    k1 = cp.argmax(cold, axis=0)                                  # the first level below freezing (0: none or all)
+    none = ~cold.any(axis=0)
+    k1 = cp.where(none, T.shape[0] - 1, k1)
+    k0 = cp.maximum(k1 - 1, 0)
+    t0 = cp.take_along_axis(T, k0[None], axis=0)[0]
+    t1 = cp.take_along_axis(T, k1[None], axis=0)[0]
+    f = cp.clip((t0 - 273.15) / cp.maximum(t0 - t1, 1.0e-3), 0.0, 1.0)
+    h = z[k0] + f * (z[k1] - z[k0])
+    h = cp.where(k1 == 0, z[0], h)
+    return cp.ascontiguousarray(cp.where(none, z[-1], h), dtype=cp.float32)
 
 
-def add_zdr_arc(f: "PatchRadarFields", env, seed: int) -> None:
-    """Each mature supercell's ZDR arc in the patch's Zv and rho_hv (in place; Zh unchanged)."""
+# The ZDR arc (Kumjian & Ryzhkov 2008, 2009; Dawson et al. 2015) from size sorting.  Rain leaves the melting level
+# with one spread of sizes and falls through the storm-relative wind: a drop of fall speed v drifts U dz / v through
+# each layer, so the big, fast drops land near where they formed and the small ones far downwind.  Where the low-level
+# storm-relative inflow is strong (the strongly sheared, high-helicity environments of supercells) the inflow edge
+# of the forward flank keeps only the big drops: ZDR 3-5 dB in modest echo, with small drops piled up deeper in.  The
+# rain at each level below SORT_TOP is the source level's rain (the scheme's mass and number there, gamma mu = 2,
+# SORT_BINS sizes) gathered from where each size started (map_coordinates on the storm-relative drift through the
+# levels above, mode "nearest" so a nest's edge carries its neighbours' rain), and its D0 replaces the scheme's own in
+# the share of the local rain the sorted rain accounts for (the rest formed lower down).  Steady state in the storm's
+# frame; no evaporation, breakup or collisions on the way down.
+SORT_TOP = (1500.0, 3500.0)       # m: the source level, the 0 C height clipped to these
+SORT_BINS = np.geomspace(0.3, 7.0, 12)   # mm
+
+
+def rain_size_sorting(f: "PatchRadarFields", env, qr, nr, rho, h0):
+    """(D0 (mm) of the size-sorted rain on the lowest levels, 0 where there is none, that many levels), or None."""
     import cupy as cp
     from cupyx.scipy import ndimage
-    if f.vrot is None:
-        return
-    dx = f.dx
-    zh_host = np.asarray(env.z_h)
-    k1 = min(int(np.searchsorted(zh_host, 1000.0)), f.nz - 1)
-    m = max(3, int(round(2.0 * max(TVS_RADIUS, 2.5 * dx) / dx)) | 1)
-    rot = cp.clip((f.vrot - ARC_VROT[0]) / (ARC_VROT[1] - ARC_VROT[0]), 0.0, 1.0)
-    rot = rot * (ndimage.maximum_filter(f.wc[k1], size=m) >= ARC_UPDRAFT)
-    n = max(1, int(round(ARC_RFD_KM * 1000.0 / dx)))
-    cold = ndimage.minimum_filter(f.thp0.astype(cp.float32), size=2 * n + 1)
-    rfd = cp.clip((cold - ARC_RFD[0]) / (ARC_RFD[1] - ARC_RFD[0]), 0.0, 1.0)
-    score = rot * rfd
-    peak = (score >= 0.15) & (score >= ndimage.maximum_filter(score, size=int(round(12000.0 / dx)) | 1))
-    if not bool(peak.any()):
-        return
-    jj, ii = cp.nonzero(peak)
-    order = cp.argsort(-score[jj, ii])[:ARC_MAX]
-    centres = [(int(j), int(i), float(score[j, i])) for j, i in zip(cp.asnumpy(jj[order]), cp.asnumpy(ii[order]))]
-    # storm-relative winds of the sounding: the low-level inflow (0-1 km) and where the forward flank lies (3-6 km)
-    zz = zh_host
+    zh = np.asarray(env.z_h, dtype=np.float64)
+    top = float(np.clip(float(cp.median(h0)), *SORT_TOP))
+    ks = int(np.searchsorted(zh, top))
+    if ks < 2 or ks >= len(zh):
+        return None
+    W = rho[ks] * qr[ks]                                           # kg/m3 of rain at the source level
+    if float(W.max()) < 1.0e-5:
+        return None
+    Nt = rho[ks] * nr[ks]
+
+    def gamma(W_, Nt_):                                            # slope (1/mm) and D0 (mm) of the mu = 2 gamma
+        lam = cp.cbrt(10.0 * math.pi * 1000.0 * cp.maximum(Nt_, 1.0) / cp.maximum(W_, 1.0e-12)) / 1000.0
+        d0 = cp.clip(5.67 / lam, 0.15, 5.0)
+        return 5.67 / d0, d0
+
+    lam, _ = gamma(W, Nt)
+    edges = np.sqrt(SORT_BINS[1:] * SORT_BINS[:-1])
+    edges = np.concatenate(([SORT_BINS[0] ** 2 / edges[0]], edges, [SORT_BINS[-1] ** 2 / edges[-1]]))
+    D = cp.asarray(SORT_BINS, cp.float32)[:, None, None]
+    dD = cp.asarray(np.diff(edges), cp.float32)[:, None, None]
+    # drops per m3 in each size at the source: N0 D^2 exp(-lam D) dD, the mass the scheme's (pi/6 rho_w Gamma(6) N0 /
+    # lam^6 = W)
+    N0 = W * 1000.0 * lam ** 6 / 0.0628319
+    src = cp.where(W[None] > 1.0e-7, N0[None] * D * D * cp.exp(-lam[None] * D) * dD, 0.0).astype(cp.float32)
+    vb = SORT_BINS
+    vfall = -0.1021 + 4.932 * vb - 0.9551 * vb ** 2 + 0.07934 * vb ** 3 - 0.002362 * vb ** 4   # Brandes et al. 2002
+    vfall = cp.asarray(np.maximum(vfall, 0.3), cp.float32)[:, None, None]
     cx, cy = env.storm_motion
-    lo, mid = zz <= 1000.0, (zz >= 3000.0) & (zz <= 6000.0)
-    lo = lo if lo.any() else zz <= zz[1]
-    inf = np.array([np.mean(env.u_ground[lo]) - cx, np.mean(env.v_ground[lo]) - cy])
-    fwd = np.array([np.mean(env.u_ground[mid]) - cx, np.mean(env.v_ground[mid]) - cy]) if mid.any() else -inf
-    if np.hypot(*inf) < 2.0:
-        return
-    srh = float(getattr(env, "diag", {}).get("srh1", 150.0)) if isinstance(getattr(env, "diag", None), dict) else 150.0
-    gain = float(np.clip(0.55 + srh / 600.0, 0.6, 1.25))          # more low-level helicity, a stronger arc
-    # the inflow flank: right of the storm's motion (its southern / eastern side), leaning toward where the
-    # low-level storm-relative inflow comes from -- for a fast storm that is its front, not its side
-    sm = math.hypot(cx, cy)
-    right = f.cyc * np.array([cy, -cx]) / sm if sm > 2.0 else -inf / np.hypot(*inf)   # (left, south)
-    n_in = right + 0.5 * (-inf / np.hypot(*inf))
-    n_in = n_in / max(np.hypot(*n_in), 1e-6)
-    fw = fwd / max(np.hypot(*fwd), 1e-6)
-    kz = min(int(np.searchsorted(zh_host, 500.0)), f.nz - 1)
-    dbz = 10.0 * cp.log10(cp.maximum(f.zh[kz], 1e-3))
-    gy, gx = cp.gradient(dbz, dx / 1000.0)
-    edge = cp.clip(-(gx * float(n_in[0]) + gy * float(n_in[1])) / ARC_GRAD, 0.0, 1.0)
-    # a broad band reaching into the echo from its edge, not just the steepest cells
-    edge = ndimage.gaussian_filter(ndimage.maximum_filter(edge, size=max(3, int(round(ARC_WIDTH / dx)) | 1)),
-                                   sigma=max(1.0, 0.4 * ARC_WIDTH / dx))
-    edge = cp.clip(edge * 1.6, 0.0, 1.0)
-    ny, nx = dbz.shape
-    X = (cp.arange(nx, dtype=cp.float32) + 0.5) * dx
-    Y = (cp.arange(ny, dtype=cp.float32) + 0.5) * dx
-    arc = cp.zeros((ny, nx), cp.float32)
-    hook = cp.zeros((ny, nx), cp.float32)
-    for j, i, s in centres:
-        rx, ry = X[None, :] - (i + 0.5) * dx, Y[:, None] - (j + 0.5) * dx
-        d = cp.hypot(rx, ry)
-        reach = cp.clip((ARC_REACH[1] - d) / (ARC_REACH[1] - ARC_REACH[0]), 0.0, 1.0)
-        # on the forward flank's side of the circulation, and on its inflow side of the echo
-        ahead = cp.clip((rx * float(fw[0]) + ry * float(fw[1]) + 3000.0) / 4000.0, 0.0, 1.0)
-        inside = cp.clip((rx * float(n_in[0]) + ry * float(n_in[1]) + 8000.0) / 6000.0, 0.0, 1.0)
-        arc = cp.maximum(arc, s * reach * ahead * inside)
-        hook = cp.maximum(hook, s * cp.clip(1.0 - d / ARC_HOOK, 0.0, 1.0))
-    a, b, c, e = ARC_DBZ
-    band = cp.clip((dbz - a) / (b - a), 0.0, 1.0) * cp.clip((e - dbz) / (e - c), 0.0, 1.0)
-    w = arc * band * (0.35 + 0.65 * edge)                          # strongest at the edge, some way into the echo
-    if float(w.max()) < 0.05:
-        return
-    rs = cp.random.RandomState(seed)
-    grain = 0.75 + 0.5 * rs.random_sample(w.shape, dtype=cp.float32)
-    w = ndimage.gaussian_filter(w, sigma=max(1.0, 1000.0 / dx))     # soft edges: no hard line round the arc
-    w = cp.clip(w * grain * gain, 0.0, 1.0)
-    zdr_db = ARC_ZDR[0] + (ARC_ZDR[1] - ARC_ZDR[0]) * w + 1.0 * hook * cp.clip(w / 0.3, 0.0, 1.0)
-    kt = min(int(np.searchsorted(zh_host, ARC_TOP[1])) + 1, f.nz)
-    wz = cp.asarray(np.clip((ARC_TOP[1] - zh_host[:kt]) / (ARC_TOP[1] - ARC_TOP[0]), 0.0, 1.0), cp.float32)
-    W = (cp.clip(w / 0.15, 0.0, 1.0)[None] * wz[:, None, None])   # how much of the column is the arc's
-    zh = f.zh[:kt]
-    cur = 10.0 * cp.log10(cp.maximum(zh, 1e-6) / cp.maximum(f.zv[:kt], 1e-6))
-    new = cp.maximum(cur, zdr_db[None])
-    db = cur + W * (new - cur)
-    rho = cp.clip(f.rz[:kt] / cp.maximum(cp.sqrt(zh * f.zv[:kt]), 1e-6), 0.0, 1.0)
-    rho = rho + W * (0.975 - rho) * (rho < 0.975)                  # big drops: a little under rain's 0.99
-    f.zv[:kt] = (zh / 10.0 ** (0.1 * db)).astype(cp.float32)
-    f.rz[:kt] = (rho * cp.sqrt(zh * f.zv[:kt])).astype(cp.float32)
+    ny, nx = W.shape
+    jj, ii = cp.meshgrid(cp.arange(ny, dtype=cp.float32), cp.arange(nx, dtype=cp.float32), indexing="ij")
+    bb = cp.broadcast_to(cp.arange(len(SORT_BINS), dtype=cp.float32)[:, None, None], src.shape)
+    ex = cp.zeros(src.shape, cp.float32)                          # m each size has drifted east, north
+    ey = cp.zeros(src.shape, cp.float32)
+    out = cp.zeros((ks, ny, nx), cp.float32)
+    for k in range(ks - 1, -1, -1):
+        dz = float(zh[k + 1] - zh[k])
+        u = 0.5 * (f.uc[k] + f.uc[k + 1]) - cx
+        v = 0.5 * (f.vc[k] + f.vc[k + 1]) - cy
+        v_t = vfall * ((1.2 / cp.maximum(0.5 * (rho[k] + rho[k + 1]), 0.3)) ** 0.4)[None]
+        ex += u[None] * dz / v_t
+        ey += v[None] * dz / v_t
+        got = ndimage.map_coordinates(src, cp.stack([bb, jj[None] - ey / f.dx, ii[None] - ex / f.dx]),
+                                      order=1, mode="nearest")
+        m3 = (got * D ** 3).sum(axis=0)
+        m4 = (got * D ** 4).sum(axis=0)
+        d0s = cp.clip(0.945 * m4 / cp.maximum(m3, 1.0e-12), 0.15, 5.5)     # D0 = 0.945 Dm for mu = 2
+        Wk = rho[k] * qr[k]
+        share = cp.clip(math.pi / 6.0 * 1.0e-6 * m3 / cp.maximum(Wk, 1.0e-12), 0.0, 1.0)  # kg/m3 sorted / local
+        _, d0l = gamma(Wk, rho[k] * nr[k])
+        d0 = cp.exp(share * cp.log(d0s) + (1.0 - share) * cp.log(d0l))
+        out[k] = cp.where((Wk > 1.0e-7) & (m3 > 0.0), d0, 0.0)
+    return cp.ascontiguousarray(out), ks
 
 
 # The V-notch (Lemon et al. 1978; Browning & Donaldson 1963): the strong upper-level storm-relative flow parts
@@ -1474,8 +1587,12 @@ DEBRIS_V1 = 80.0              # m/s: full strength (violent)
 DEBRIS_STRONG = 50.0          # m/s: only strong tornadoes (EF2+, ~110 mph) show a debris ball
 DEBRIS_MAX_R = 1200.0         # m: the ball's (and its CC drop's) radius, at most: 1.5 mi across
 DEBRIS_ZETA_500M = 0.08       # 1/s at a 500 m grid, scaled with it: a resolved vortex's tight core
-DEBRIS_RHO = (0.7, 0.5)          # rho_hv of the debris alone: 0.7 - 0.5 x load, ~0.6 light .. 0.2 the heaviest
-                                 # (observed TDSs: 0.2-0.7, Ryzhkov et al. 2005; 0.8 - 0.45 x load left them too high)
+DEBRIS_RHO = (0.15, 0.85)        # rho_hv of the debris alone: Mie-sized pieces .. small ones (observed TDSs 0.2-0.7,
+                                 # Ryzhkov et al. 2005; Bodine et al. 2014); ~0.5 for light loads, ~0.2 the heaviest
+DEBRIS_SIZE = (0.06, 0.25)       # m: the biggest pieces near the ground, the lightest .. the heaviest load
+DEBRIS_SIZE_TOP = 0.01           # m: what is lofted highest (leaves, insulation)
+DEBRIS_SIZE_H = 1500.0           # m: the big pieces' e-folding height
+DEBRIS_MIE_X = 3.0               # the size parameter (pi D / lambda) by which a piece decorrelates
 DEBRIS_CLEAR = (0.75, 0.2, 0.6)  # the share of the core's rain echo the debris takes over: 75% for the
                                  # weakest, 95% from strength 0.6 (EF3) up, as the ball builds up (g): enough that
                                  # even an EF0-1's CC drop shows as a solid patch, not speckle
@@ -2819,12 +2936,19 @@ def add_debris(f: "PatchRadarFields", env, seed: int) -> bool:
         zd = cp.maximum(zd, taken)
         del taken, keep
     rs = cp.random.RandomState(seed)
-    zdr = 10.0 ** (0.1 * cp.clip(rs.standard_normal(zd.shape, dtype=cp.float32), -3.0, 3.0))
-    # the debris' own rho_hv, light loads to the heaviest (DEBRIS_RHO)
-    rho = cp.clip(DEBRIS_RHO[0] - DEBRIS_RHO[1] * load[None] + 0.06 * rs.standard_normal(zd.shape, dtype=cp.float32),
-                  0.15, 0.95)
-    # lighter, sparser debris aloft: the CC drop gets shallower with height, nearly gone by 45 kft
-    rho = rho + (DEBRIS_RHO_TOP - rho) * up ** 0.8
+    # the debris' own polarimetry from its size (DEBRIS_SIZE): big, irregular, tumbling pieces scatter as Mie
+    # particles, so the bigger they are against the wavelength the less their H and V echoes correlate and the more
+    # their ZDR scatters about a little below 0; the heaviest loads loft the biggest pieces, which stay low while
+    # leaves and insulation go up high
+    big = DEBRIS_SIZE[0] + (DEBRIS_SIZE[1] - DEBRIS_SIZE[0]) * load[None]
+    size = DEBRIS_SIZE_TOP + (big - DEBRIS_SIZE_TOP) * cp.exp(-zk / DEBRIS_SIZE_H)
+    mie = 1.0 - cp.exp(-math.pi * size / LAMBDA_S / DEBRIS_MIE_X)
+    zdr_db = -0.3 * mie + (0.6 + 1.6 * mie) * cp.clip(rs.standard_normal(zd.shape, dtype=cp.float32), -2.5, 2.5)
+    zdr = 10.0 ** (0.1 * zdr_db)
+    rho = cp.clip(DEBRIS_RHO[1] - (DEBRIS_RHO[1] - DEBRIS_RHO[0]) * mie
+                  + 0.05 * rs.standard_normal(zd.shape, dtype=cp.float32), 0.12, 0.95)
+    # sparser debris aloft: the CC drop gets shallower with height, nearly gone by 45 kft
+    rho = rho + (DEBRIS_RHO_TOP - rho) * up ** 1.2
     if tilt is not None:
         rho = _shift_levels(rho, tilt, fill=0.9)
     f.zh[:kt] += zd
@@ -3509,7 +3633,7 @@ def _sample_cut(radar: Radar, cut: Cut, proj: geo.Lambert, fields, az0_deg: floa
     daz = 360.0 / nrad
     # sampled to n_far: the echoes beyond a Doppler cut's own range fold into it (range_fold)
     ngate = max(cut.n_ref, cut.n_far if cut.kind in ("dop", "both") else 0)
-    acc = cp.zeros((nrad, ngate, 10), dtype=cp.float32)
+    acc = cp.zeros((nrad, ngate, NCH), dtype=cp.float32)
     args = np.zeros((), dtype=_sweep_struct_dtype())
     args["lat0"] = math.radians(radar.lat)
     args["lon0"] = math.radians(radar.lon)
@@ -3530,6 +3654,10 @@ def _sample_cut(radar: Radar, cut: Cut, proj: geo.Lambert, fields, az0_deg: floa
     args["pR"] = geo.R_EARTH
     args["ca_z0"] = clear_air_z0(radar)
     args["ca_top"] = CLEAR_AIR_TOP
+    sl_off, sl_h, sl_v, sl_x = antenna_sidelobes(radar.kind)
+    args["nsl"] = len(sl_off)
+    for name, val in (("sloff", sl_off), ("slh", sl_h), ("slv", sl_v), ("slx", sl_x)):
+        args[name][:len(val)] = val
     blk = None
     if terrain is not None:
         g, args["gx0"], args["gy0"], args["gdx"], args["gn"], ground = ground_raster(radar, terrain)
@@ -3547,23 +3675,47 @@ def _sample_cut(radar: Radar, cut: Cut, proj: geo.Lambert, fields, az0_deg: floa
             f.lzh, f.lzv, f.lrz = (cp.log(cp.maximum(a, Z_FLOOR)) for a in (f.zh, f.zv, f.rz))
         _launch("sample_sweep", nrad * ngate,
                 (args, f.z_h, f.lzh, f.lzv, f.lrz, f.kdp, f.vt, f.uc, f.vc, f.wc,
-                 f.tke if f.tke is not None else np.intp(0),
+                 f.tke if f.tke is not None else np.intp(0), f.ahi, f.dh,
                  cp.asarray(vort) if args["nvort"] else np.intp(0),
                  tab if args["nvort"] else np.intp(0),
                  f.hgt if (blk is not None and f.hgt is not None) else np.intp(0),
                  blk if blk is not None else np.intp(0), acc))
     _clear_air_outside(acc, radar, cut, proj, az0_deg, wind)
-    acc, across = _beam_width(acc, daz, radar.beamwidth)
-    # beam weights of the 5 sub-beams that are above ground (all, normally), and across the beam
-    wsum = float(sum(math.exp(-TWO_WAY * o * o) for o in SUB_OFFSETS)) * across
+    # beam weights of the 5 sub-beams that are above ground (all, normally): one radial's sums, before the beam across
+    # azimuth adds its neighbours'
+    wsub = float(sum(math.exp(-TWO_WAY * o * o) for o in SUB_OFFSETS))
+    kscale = LAMBDA_S / cut.wavelength                      # the fields' S-band KDP at this radar's wavelength
+    pia_h, pia_dp = path_attenuation(acc[..., 6] * (kscale / wsub), acc[..., 10] / wsub, cut.wavelength, cut.gate)
+    raw = acc
+    acc, across = _beam_width(raw, daz, radar.beamwidth)
+    wsum = wsub * across
+    kdp = acc[..., 6] * (kscale / wsum)
+    # the hail spikes, from the echo as it is (the spike's own path loses what it crosses)
+    Zi = acc[..., 1]
+    Zisafe = cp.maximum(Zi, 1e-12)
+    vel_i = acc[..., 4] / Zisafe
+    sw_i = cp.sqrt(cp.maximum(acc[..., 5] / Zisafe - vel_i * vel_i, 0.0) + 0.6667 * acc[..., 7] / Zisafe + 0.8 ** 2)
+    spike = three_body_spikes(cut, radar, Zi / wsum, vel_i, sw_i, acc[..., 11] / Zisafe, acc[..., 10] / wsum, kdp,
+                              pia_h, pia_dp)
+    del Zisafe, vel_i, sw_i
+    # what the radial loses on the way out and back, H and V (the main beam's and its vertical sidelobes' echo)
+    aH = 10.0 ** (-0.1 * pia_h)
+    aV = 10.0 ** (-0.1 * (pia_h + pia_dp))
+    aX = cp.sqrt(aH * aV)
+    for c, att in ((1, aH), (2, aV), (3, aX), (4, aH), (5, aH), (7, aH), (12, aH), (13, aV), (14, aX), (15, aH),
+                   (16, aH)):
+        acc[..., c] *= att
+    add_azimuth_sidelobes(acc, raw, aH, aV, aX, radar, cut)
+    del raw, aH, aV, aX
+    for c, s_ in ((1, 12), (2, 13), (3, 14), (4, 15), (5, 16)):
+        acc[..., c] += acc[..., s_]
+    if spike is not None:
+        for c, key in ((1, "zh"), (2, "zv"), (3, "rz"), (4, "vz"), (5, "v2z")):
+            acc[..., c] += wsum * spike[key]
     Zs = acc[..., 1]
     has = Zs > 1.0e-6
     Z = Zs / wsum
     dbz = cp.where(has, 10.0 * cp.log10(cp.maximum(Z, 1e-10)), -99.0)
-    if cut.wavelength < 0.04:
-        pass                                  # a DOW: no attenuation (the user's choice)
-    elif cut.wavelength < 0.08:
-        dbz = cp.where(has, dbz - c_band_attenuation(dbz, has, cut.gate), dbz)
     out = {"REF": dbz}
     Zsafe = cp.maximum(Zs, 1e-12)
     vel = acc[..., 4] / Zsafe
@@ -3578,11 +3730,9 @@ def _sample_cut(radar: Radar, cut: Cut, proj: geo.Lambert, fields, az0_deg: floa
     # beam spans different ZDR (hail core edges, the ZDR arc) as a real beam's is
     rho = cp.clip(acc[..., 3] / cp.sqrt(Zsafe * cp.maximum(acc[..., 2], 1e-12)), 0.2, 1.05)
     out["RHO"] = rho
-    kdp = acc[..., 6] / wsum
     phi = 60.0 + 2.0 * cp.cumsum(kdp, axis=1) * (cut.gate / 1000.0)
     out["PHI"] = cp.mod(phi, 360.0)
     out["_has"] = has
-    add_three_body_spike(cut, out)
     out["_ngate"] = cut.n_ref
     aw = acc[..., 8]
     out["_air_vel"] = cp.where(aw > 1.0e-6, acc[..., 9] / cp.maximum(aw, 1.0e-6), cp.nan)
@@ -3656,86 +3806,301 @@ def add_noise(radar: Radar, cut: Cut, data: dict, seed: int) -> None:
         data["_has"] = has | spk
 
 
-# C-band attenuation: a TDWR's beam loses power through heavy rain and hail, so echo behind a core reads
-# too weak or vanishes (the "attenuation shadow" TDWR users know).  Specific attenuation from the rain rate
-# implied by Z (Z = 300 R^1.4, A = 0.0018 R^1.05 dB/km one way at 5.3 cm), more in hail cores (past 55 dBZ,
-# Mie scattering), integrated two-way along the ray in front of each gate, at most ATTEN_MAX dB.
-ATTEN_MAX = 40.0
+# Attenuation.  Every radar's beam loses power through rain and hail, more the shorter its wavelength: a WSR-88D
+# (10.7 cm) a dB or two behind the heaviest cores, a C-band radar (TDWR, 5.3 cm) 10-20 dB behind a hail core, a DOW
+# (X band, 3.2 cm) its signal behind a core altogether -- the "attenuation shadow", a weak or empty wedge downrange,
+# with ZDR biased low there.  Specific attenuation (one way) at each gate: rain's alpha x KDP and differential
+# beta x KDP (KDP at the radar's wavelength; Bringi & Chandrasekar 2001, Ryzhkov & Zrnic 2019), and hail's as
+# PIA_HAIL dB/km per unit of the fields' hail index ((Z_hail / 10^6)^0.6, wetter hail more: radar_fields), which Mie
+# scattering makes far stronger than rain's at C and X band (Ryzhkov et al. 2013; Gu et al. 2011).  Summed two-way
+# along each radial in front of each gate (half the gate's own), at most ATTEN_MAX (beyond it the echo is gone).  The
+# lost signal is lost from the signal-to-noise ratio too (add_noise censors it, its CC falls and its ZDR scatters).
+# (wavelength m, alpha dB per deg of KDP, beta, hail dB/km per unit index)
+ATTENUATION = ((0.1071, 0.017, 0.004, 0.03), (0.0532, 0.073, 0.016, 0.6), (0.0318, 0.28, 0.045, 1.2))
+HAIL_ADP = 0.1                    # differential attenuation by hail, of its attenuation (melting hail's torus)
+ATTEN_MAX = 60.0                  # dB, two-way
+ATTEN_DP_MAX = 12.0               # dB of differential attenuation
 
 
-def c_band_attenuation(dbz, has, gate_m: float):
-    """Two-way path-integrated attenuation (dB) in front of each gate of a C-band ray."""
+def attenuation_coefficients(wavelength: float) -> tuple:
+    """(alpha, beta, hail) at a wavelength (m): ATTENUATION's, interpolated in log wavelength."""
+    lw = [math.log(r[0]) for r in ATTENUATION]
+    x = min(max(math.log(wavelength), lw[-1]), lw[0])
+    for (a, b) in ((0, 1), (1, 2)):
+        if lw[b] <= x <= lw[a]:
+            t = (lw[a] - x) / (lw[a] - lw[b])
+            return tuple(math.exp((1 - t) * math.log(ATTENUATION[a][c]) + t * math.log(ATTENUATION[b][c]))
+                         for c in (1, 2, 3))
+    return ATTENUATION[0][1:]
+
+
+def path_attenuation(kdp, ahi, wavelength: float, gate_m: float):
+    """Two-way path-integrated attenuation (dB) to each gate of each radial, H and differential (H - V), from the
+    radials' KDP (deg/km at this wavelength) and hail index."""
     import cupy as cp
-    d = cp.where(has, dbz, -30.0)
-    R = cp.minimum((10.0 ** (0.1 * d) / 300.0) ** (1.0 / 1.4), 200.0)
-    A = 0.0018 * R ** 1.05 * (1.0 + 0.15 * cp.clip(d - 55.0, 0.0, 15.0))
-    pia = 2.0 * cp.cumsum(A, axis=1) * (gate_m / 1000.0)
-    pia = cp.concatenate([cp.zeros_like(pia[:, :1]), pia[:, :-1]], axis=1)
-    return cp.minimum(pia, ATTEN_MAX)
+    alpha, beta, hail = attenuation_coefficients(wavelength)
+    k = cp.maximum(kdp, 0.0)
+    a = alpha * k + hail * ahi
+    d = beta * k + HAIL_ADP * hail * ahi
+    km = gate_m / 1000.0
+    pia = 2.0 * (cp.cumsum(a, axis=1) - 0.5 * a) * km
+    pdp = 2.0 * (cp.cumsum(d, axis=1) - 0.5 * d) * km
+    return cp.minimum(pia, ATTEN_MAX).astype(cp.float32), cp.minimum(pdp, ATTEN_DP_MAX).astype(cp.float32)
 
 
-# Three-body scatter spike (the hail spike, the flare echo; Zrnic 1987, Lemon 1998).  A core strong enough
-# (Lemon: 63 dBZ at S band; lower at C band, whose hail scatters more) sends some of the beam down to the
-# ground, which sends it back up into the core and from there to the radar: that power comes in late, so it
-# shows as a weak spike straight downrange of the core, about as long as the core is high (multiple scattering
-# stretches it), 5-25 dBZ fading outward, with ZDR high, CC low and wide spectrum widths.  Its power goes as the
-# core's twice over (it scatters off the core going in and coming out), so a core at the threshold throws one at
-# the edge of detection and each ray's spike is as strong as that ray's core: the core's flanks throw short weak
-# ones, its middle the long strong one, and the spike tapers to a point.  Its velocity is the core's radial
-# velocity less the hail's fall speed (the hail falls toward the ground, shortening the core-ground legs of the
-# path: Zrnic 1987), so it reads strongly inbound.  Any gate that strong makes one: a hail core, or a violent
-# tornado's debris ball.  One spike per ray, from its strongest gate; the spike adds to the echo already there (so
-# a core's own edge hides its start, and rain beyond it swamps it).  Low tilts barely show one: the core is low,
-# the spike short.
-# The threshold is lower than Lemon's 63 dBZ: the cores here read low on purpose (graupel_echo keeps only part of
-# graupel's echo, 2026-11-19) and the beam's average takes a few dB more off a core a few km wide, so a core that
-# would read 63+ on a real radar samples at 57-62, and at 63 the spike almost never showed (the user, 2026-12-06).
-TBSS_MIN = {"S": 57.0, "C": 53.0}      # dBZ of the sampled core
-TBSS_EX = 20.0                         # dB past the threshold that still makes it stronger
-TBSS_DB = (8.0, 1.5, 30.0)             # dBZ of the spike's start: 8 at the threshold, +1.5 per dB past it, at most 30
-TBSS_FADE = 22.0                       # dB it fades over its length
-TBSS_LEN = (1.5, 1000.0, 3000.0, 30000.0)   # m: 1.5 x the core's height + 1 km per dB past the threshold, 3..30 km
-TBSS_FALL = (12.0, 1.0, 30.0)          # m/s the hail falls: 12 at the threshold, +1 per dB past it, at most 30
-TBSS_SW, TBSS_ZDR, TBSS_RHO = 8.0, 5.0, 0.45
+# The antenna's sidelobes.  A dish's pattern is not just its main lobe: rings of sidelobes surround it, ~25-30 dB
+# down one way (50-60 two way), then weaker far out.  A core of 65-75 dBZ next to the beam -- beside it in azimuth,
+# above or below it in elevation -- sends back enough through them to show as weak echo (10-25 dBZ) where there is
+# none: the faint halo round intense cores, echo over a storm's top at the tilts above its core.  It carries the
+# core's velocity, and its ZDR and CC are those of the H and V patterns' sidelobes, which differ (an E-plane and an
+# H-plane illumination): CC low, ZDR biased.  Each radar's pattern is that of its dish (ANTENNA: a circular
+# aperture's illumination tapered as p + (1 - p)(1 - r^2)^n, its V plane tapered a little more, a floor where the
+# reflector's surface errors and the feed's spillover take over), scaled to the radar's beamwidth: a WSR-88D's first
+# sidelobe ~-31 dB, a TDWR's ~-27, an international C band's ~-26, a DOW's ~-22 (a small dish on a truck).  Across
+# azimuth the sidelobes beyond the main lobe's first null are convolved round each sweep (add_azimuth_sidelobes);
+# above and below, SL_MAX elevations are sampled per gate (sample_sweep), each the mean pattern over its band.
+ANTENNA = {"wsr88d": (2.0, 0.22, 0.3, -50.0), "legacy": (2.0, 0.22, 0.3, -50.0), "tdwr": (1.6, 0.22, 0.3, -50.0),
+           "cband": (1.5, 0.25, 0.3, -45.0), "dow": (1.0, 0.30, 0.3, -40.0)}
+SIDELOBE_BANDS = (0.0, 0.6, 1.3, 2.2, 3.5, 5.5)    # beamwidths past the first null: the vertical samples' bands
+_ANTENNA_CACHE: dict = {}
+_trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")
 
 
-def add_three_body_spike(cut: Cut, data: dict) -> None:
-    """The three-body scatter spikes of one sampled cut (sample_cut's arrays, in place).  Not at X band (a
-    DOW: no attenuation either, the user's choice)."""
+def antenna_pattern(kind: str):
+    """(theta (beamwidths, 0..20), one-way H amplitude, V amplitude, the H pattern's first null (beamwidths))."""
+    got = _ANTENNA_CACHE.get(("pattern", kind))
+    if got is not None:
+        return got
+    from scipy.special import j0
+    n, p, dn, floor = ANTENNA.get(kind, ANTENNA["wsr88d"])
+    t = np.linspace(0.0, 1.0, 801)
+    u = np.linspace(0.0, 120.0, 12001)
+
+    def amp(nn):
+        e = p + (1.0 - p) * (1.0 - t * t) ** nn
+        f = _trapezoid(e[None, :] * j0(u[:, None] * t[None, :]) * t[None, :], t, axis=1)
+        return f / f[0]
+
+    fh, fv = amp(n), amp(n + dn)
+    i = int(np.argmax(fh * fh < 0.5))                               # the half-power point, one way
+    p0, p1 = fh[i - 1] ** 2, fh[i] ** 2
+    u3 = float(u[i - 1] + (p0 - 0.5) / (p0 - p1) * (u[i] - u[i - 1]))
+    theta = u / (2.0 * u3)                                            # -3 dB one way at half a beamwidth
+    keep = theta <= 20.0
+    lo = 10.0 ** (floor / 20.0)
+    fh = np.sign(fh[keep]) * np.maximum(np.abs(fh[keep]), lo)
+    fv = np.sign(fv[keep]) * np.maximum(np.abs(fv[keep]), lo)
+    theta = theta[keep]
+    null = float(theta[np.argmax(fh < 0.0)])
+    got = (theta, fh, fv, null)
+    _ANTENNA_CACHE[("pattern", kind)] = got
+    return got
+
+
+def antenna_sidelobes(kind: str) -> tuple:
+    """The vertical sidelobes sample_sweep samples: elevation offsets (beamwidths) and their two-way weights (H, V and
+    the H-V cross term), each its band's mean pattern per a main-beam sub-beam's 0.25-beamwidth spacing."""
+    got = _ANTENNA_CACHE.get(("vertical", kind))
+    if got is not None:
+        return got
+    theta, fh, fv, null = antenna_pattern(kind)
+    off, wh, wv, wx = [], [], [], []
+    for a, b in zip(SIDELOBE_BANDS[:-1], SIDELOBE_BANDS[1:]):
+        m = (theta >= null + a) & (theta < null + b)
+        th = theta[m]
+        integ = lambda g: float(_trapezoid(g[m], th)) / 0.25                     # noqa: E731
+        for sgn in (1.0, -1.0):
+            off.append(sgn * (null + 0.5 * (a + b)))
+            wh.append(integ(fh ** 4))
+            wv.append(integ(fv ** 4))
+            wx.append(integ(fh * fh * fv * fv))
+    got = tuple(np.asarray(v[:SL_MAX], np.float32) for v in (off, wh, wv, wx))
+    _ANTENNA_CACHE[("vertical", kind)] = got
+    return got
+
+
+def sidelobe_kernels(kind: str, nrad: int, elev_deg: float, beamwidth: float):
+    """The two-way sidelobe weights (H, V, cross) of each radial offset round a sweep, beyond the main lobe's first
+    null (its main lobe is _beam_width's): each radial's mean pattern over its own azimuths, at this elevation."""
+    key = ("azimuth", kind, nrad, round(elev_deg, 2), round(beamwidth, 3))
+    got = _ANTENNA_CACHE.get(key)
+    if got is not None:
+        return got
+    theta, fh, fv, null = antenna_pattern(kind)
+    daz = 360.0 / nrad
+    k = np.minimum(np.arange(nrad), nrad - np.arange(nrad)).astype(np.float64)
+    sub = (np.arange(9) + 0.5) / 9.0 - 0.5
+    ang = np.abs(k[:, None] + sub[None, :]) * daz * math.cos(math.radians(elev_deg)) / beamwidth   # beamwidths
+    out = []
+    for g in (fh ** 4, fv ** 4, fh * fh * fv * fv):
+        w = np.interp(ang, theta, g, right=0.0) * (ang >= null)
+        out.append(w.mean(axis=1))
+    got = tuple(np.asarray(o, np.float32) for o in out)
+    _ANTENNA_CACHE[key] = got
+    return got
+
+
+def add_azimuth_sidelobes(acc, raw, aH, aV, aX, radar: Radar, cut: Cut) -> None:
+    """The echo the sweep's other radials send back through the antenna's sidelobes across azimuth, added to the
+    beam's sums (in place): each radial's own sums (``raw``: one radial, before _beam_width), attenuated along it,
+    convolved round the sweep."""
     import cupy as cp
-    if cut.wavelength < 0.04:
+    nrad = acc.shape[0]
+    kh, kv, kx = sidelobe_kernels(radar.kind, nrad, cut.elev, radar.beamwidth)
+    if float(max(kh.max(), kv.max())) < 1.0e-12:
         return
-    thr = TBSS_MIN["S" if cut.wavelength >= 0.08 else "C"]
-    dbz, has = data["REF"], data["_has"]
-    nrad, ng = dbz.shape
-    src = cp.where(has, dbz, -99.0)
-    g0 = src.argmax(axis=1)
-    peak = cp.take_along_axis(src, g0[:, None], axis=1)[:, 0]
-    ex = cp.clip(peak - thr, 0.0, TBSS_EX)
-    r0 = cut.first + g0.astype(cp.float32) * cut.gate
-    el = math.radians(cut.elev)
-    hs = cp.sqrt(r0 * r0 + KE_RE * KE_RE + 2.0 * r0 * KE_RE * math.sin(el)) - KE_RE    # the core's height
-    a, b, lo, hi = TBSS_LEN
-    L = cp.clip(a * hs + b * ex, lo, hi)
-    d = (cp.arange(ng, dtype=cp.float32)[None, :] - g0[:, None].astype(cp.float32)) * cut.gate
-    s = d / L[:, None]
-    on = (peak >= thr)[:, None] & (d > 0.0) & (s < 1.0)
-    f0, per, top = TBSS_DB
-    fdb = cp.minimum(f0 + per * ex, top)[:, None] - TBSS_FADE * s
-    zf = cp.where(on, 10.0 ** (0.1 * fdb), 0.0)
-    z = cp.where(has, 10.0 ** (0.1 * dbz), 0.0)
-    tot = z + zf
-    w = zf / cp.maximum(tot, 1e-12)                      # the spike's share of the power at each gate
-    data["REF"] = cp.where(on, 10.0 * cp.log10(cp.maximum(tot, 1e-10)), dbz)
-    v0, per, top = TBSS_FALL
-    vcore = cp.take_along_axis(data["VEL"], g0[:, None], axis=1)
-    vspike = vcore - cp.minimum(v0 + per * ex, top)[:, None]
-    data["VEL"] = data["VEL"] + w * (vspike - data["VEL"])
-    data["SW"] = data["SW"] + w * (TBSS_SW - data["SW"])
-    data["ZDR"] = data["ZDR"] + w * (TBSS_ZDR - data["ZDR"])
-    data["RHO"] = data["RHO"] + w * (TBSS_RHO - data["RHO"])
-    data["_has"] = has | on
+    spec = [cp.asarray(np.fft.rfft(k).real, dtype=cp.float32)[:, None] for k in (kh, kv, kx)]
+    for c, att, sp in ((1, aH, 0), (4, aH, 0), (5, aH, 0), (7, aH, 0), (2, aV, 1), (3, aX, 2)):
+        x = raw[..., c] * att
+        acc[..., c] += cp.fft.irfft(cp.fft.rfft(x, axis=0) * spec[sp], n=nrad, axis=0).astype(cp.float32)
 
+
+# Three-body scatter spikes (the hail spike, the flare echo; Zrnic 1987, Lemon 1998, Zrnic et al. 2010).  Part of the
+# beam that strikes a hail core is scattered down to the ground, which scatters some back up to the core, which sends
+# some of that to the radar: the radar hears it late, as a weak spike straight downrange of the core.  The ground
+# first returns it from right under the core (the extra path is the core's height h), then from a widening ring
+# around that point, at apparent range r_core + rho for ring points rho from the core.  At each apparent range:
+# * the core's scattering, down and back up, twice: (N sigma)^2 of its N stones per m3 of diameter D (N from the
+#   core's Z and D), their side scattering against their backscatter by their size against the wavelength (a
+#   Henyey-Greenstein phase function, forward-peaked for big stones: the spike's far end is the stones' forward
+#   scatter toward ground ahead of the core, so big hail and short wavelengths throw longer ones), over the core's
+#   depth along the radial and the beam's cross-section (wider far out, up to the core's width);
+# * the ground's backscatter at the ring's incidence angle (ground_sigma0: a Kirchhoff quasi-specular peak under the
+#   core, Lambertian far out), over the ring's area against the spreading both ways (rho^-3);
+# * the polarization: the beam's H field scatters fully toward the ground, its V field hardly at all straight down
+#   (a dipole does not radiate along its axis), more as the ring widens: ZDR very high at the spike's start, falling
+#   (negative far out), its CC the patterns' correlation over the ring (TBSS_DECOR for the multiple paths), a little
+#   depolarized by the ground (TBSS_DEPOL); big stones scatter less like dipoles (Mie);
+# * the Doppler shift: the stones fall toward the ground ring, shortening the path both ways, so the spike reads the
+#   core's radial velocity less the hail's fall speed x sin(depression) -- strongly inbound at its start, near the
+#   core's own far out -- with a wide spectrum (the ring's spread of motions);
+# * attenuation: the path to the core and back (wavelength-dependent: attenuation_coefficients), and the hail shaft
+#   under it down and up, so a C band's spike is weaker and a DOW's (X band) rarely survives at all.
+# The ring is averaged over TBSS_PHI directions, the core's height over the beam's depth (its bottom answers first).
+# Each radial throws one spike per hail core (TBSS_CORES, local maxima TBSS_SEP apart), each independent, added in
+# power to the echo already there (rain beyond the core swamps it).  TBSS_K sets the scale: a 65 dBZ core of 4 cm
+# hail 6 km up 60 km out throws a ~20 dBZ spike at S band, seen for ~10-15 km; a 60 dBZ core of 2.5 cm a few km.
+TBSS_ZMIN = 50.0                  # dBZ: weaker cores throw nothing worth computing
+TBSS_DMIN = 5.0                   # mm: hail, not rain
+TBSS_CORES = 3                    # spikes per radial at most
+TBSS_SEP = 1500.0                 # m: cores along a radial at least this far apart
+TBSS_REACH = 50000.0              # m past the core computed
+TBSS_PHI = 12
+TBSS_K = 1.7e-10
+TBSS_DEPOL = 0.08
+TBSS_DECOR = 0.85
+GROUND = (0.4, 0.35, 0.2)         # the ground under the core: |Fresnel|^2, rms slope, Lambertian backscatter
+
+
+def ground_sigma0(sin_psi):
+    """The ground's backscatter cross-section per area, seen from a point above at depression angle psi (sin psi =
+    the cosine of the incidence angle): a quasi-specular peak under the point, a Lambertian floor."""
+    import cupy as cp
+    r2, s, diffuse = GROUND
+    c2 = cp.maximum(sin_psi * sin_psi, 1.0e-4)
+    tan2 = (1.0 - c2) / c2
+    return r2 * cp.exp(-tan2 / (s * s)) / (s * s * c2 * c2) + diffuse * cp.sqrt(c2)
+
+
+def _hg(mu, g):
+    return (1.0 - g * g) / (1.0 + g * g - 2.0 * g * mu) ** 1.5
+
+
+def three_body_spikes(cut: Cut, radar: Radar, Z, vel, sw, dh, ahi, kdp, pia_h, pia_dp) -> dict | None:
+    """The three-body scatter spikes of one cut, from its beam's echo before attenuation: Z (linear), its velocity,
+    spectrum width, hail size (mm), hail attenuation index and KDP (this wavelength), and the path's two-way
+    attenuation (dB, H and differential).  Returns their power at each gate (zh, zv, rz = rho sqrt(zh zv), vz = zh v,
+    v2z = zh (v^2 + var)), or None."""
+    import cupy as cp
+    from cupyx.scipy import ndimage
+    nrad, ng = Z.shape
+    gate = cut.gate
+    zdb = 10.0 * cp.log10(cp.maximum(Z, 1.0e-10)) + 1.0e-5 * cp.arange(ng, dtype=cp.float32)[None, :]
+    nw = max(2, int(round(TBSS_SEP / gate)))
+    peak = ndimage.maximum_filter1d(zdb, size=2 * nw + 1, axis=1, mode="constant", cval=-99.0)
+    cand = (zdb >= TBSS_ZMIN) & (zdb >= peak) & (dh >= TBSS_DMIN)
+    if not bool(cand.any()):
+        return None
+    score = cp.where(cand, zdb, -999.0)
+    order = cp.argsort(-score, axis=1)[:, :TBSS_CORES]
+    ray, slot = cp.nonzero(cp.take_along_axis(score, order, axis=1) > -999.0)
+    g = order[ray, slot]
+    lam = cut.wavelength
+    el = math.radians(cut.elev)
+    se, ce = math.sin(el), math.cos(el)
+    bw = math.radians(radar.beamwidth)
+    r_c = cut.first + g.astype(cp.float32) * gate
+    hc = cp.sqrt(r_c * r_c + KE_RE * KE_RE + 2.0 * r_c * KE_RE * se) - KE_RE + radar.tower_m
+    zc, dc = Z[ray, g], dh[ray, g]
+    vc, swc = vel[ray, g], sw[ray, g]
+    # the core's depth along the radial: its gates within 6 dB of its peak
+    win = cp.clip(g[:, None] + cp.arange(-nw, nw + 1)[None, :], 0, ng - 1)
+    depth = (zdb[ray[:, None], win] >= zdb[ray, g][:, None] - 6.0).sum(axis=1).astype(cp.float32) * gate
+    # its stones: N per m3 of an exponential whose largest (~7 / lambda) are dc, holding the core's Z
+    slope = 7.0 / dc
+    nt = zc * slope ** 6 / 720.0
+    x = math.pi * dc * 1.0e-3 / lam                       # size parameter
+    ghg = cp.clip(0.25 * x, 0.0, 0.6)
+    side = (1.0 + ghg) ** 3 / (1.0 + ghg * ghg) ** 1.5    # side scatter / backscatter
+    eta = nt * (zc / nt) * side                           # the core's side scattering per volume (Z units)
+    mie = cp.clip((x - 0.5) / 2.0, 0.0, 0.7)
+    alpha, beta, hail = attenuation_coefficients(lam)
+    shaft = cp.minimum(hc, 3000.0) / 1000.0                # km of hail shaft, down and back up, half as dense
+    loss_h = pia_h[ray, g] + shaft * (hail * ahi[ray, g] + alpha * kdp[ray, g])
+    loss_v = loss_h + pia_dp[ray, g] + shaft * (beta * kdp[ray, g] + HAIL_ADP * hail * ahi[ray, g])
+    area = cp.minimum(r_c * bw, 4000.0) ** 2
+    size2 = (0.5 * cp.maximum(depth, cp.sqrt(area))) ** 2
+    base = TBSS_K * eta * eta * area * depth
+    vt = 12.4 * cp.sqrt(dc / 10.0) * cp.exp(hc / 17000.0)  # m/s: the stones' fall speed aloft
+    nwin = int(math.ceil(TBSS_REACH / gate))
+    off = cp.arange(1, nwin + 1, dtype=cp.float32)[None, :]
+    dist = off * gate                                       # m of apparent range past the core
+    spread = 0.35 * r_c * bw
+    zh = cp.zeros((ray.size, nwin), cp.float32)
+    zv, rz, vz, v2z = (cp.zeros_like(zh) for _ in range(4))
+    for dh_, wgt in ((-1.0, 0.25), (0.0, 0.5), (1.0, 0.25)):
+        hs = cp.maximum(hc + dh_ * spread, 200.0)[:, None]
+        on = dist >= hs
+        rho = cp.maximum(dist, hs)
+        sp = hs / rho
+        cp_ = cp.sqrt(cp.maximum(1.0 - sp * sp, 0.0))
+        ph = cp.zeros_like(rho)
+        pv = cp.zeros_like(rho)
+        px = cp.zeros_like(rho)
+        for j in range(TBSS_PHI):
+            phi = (j + 0.5) * 2.0 * math.pi / TBSS_PHI
+            c, s = math.cos(phi), math.sin(phi)
+            p = _hg(ce * cp_ * c - se * sp, ghg[:, None]) / _hg(0.0, ghg[:, None])
+            h = 1.0 - (cp_ * s) ** 2
+            ev = -se * cp_ * c - ce * sp
+            v = 1.0 - ev * ev
+            v = (1.0 - mie[:, None]) * v + mie[:, None] * h
+            p2 = p * p
+            ph += p2 * h * h
+            pv += p2 * v * v
+            px += p2 * h * v
+        H = (1.0 - TBSS_DEPOL) * ph + TBSS_DEPOL * pv
+        V = (1.0 - TBSS_DEPOL) * pv + TBSS_DEPOL * ph
+        X = (1.0 - TBSS_DEPOL) * px
+        # the core is not a point: at ranges no bigger than itself its parts are spread over the distances
+        geo_ = base[:, None] * ground_sigma0(sp) / (rho * rho + size2[:, None]) ** 1.5 / TBSS_PHI
+        zhs = cp.where(on, geo_ * H * (10.0 ** (-0.1 * loss_h))[:, None], 0.0)
+        zvs = cp.where(on, geo_ * V * (10.0 ** (-0.1 * loss_v))[:, None], 0.0)
+        cc = TBSS_DECOR * X / cp.sqrt(cp.maximum(H * V, 1.0e-30))
+        vs = vc[:, None] - vt[:, None] * sp
+        var = swc[:, None] ** 2 + 0.5 * cp_ * cp_ * (vc[:, None] ** 2 + 225.0) + (0.3 * vt[:, None] * sp) ** 2
+        zh += wgt * zhs
+        zv += wgt * zvs
+        rz += wgt * cc * cp.sqrt(zhs * zvs)
+        vz += wgt * zhs * vs
+        v2z += wgt * zhs * (vs * vs + var)
+    gg = g[:, None] + off.astype(g.dtype)
+    keep = (gg < ng) & (zh > 1.0e-3)
+    if not bool(keep.any()):
+        return None
+    flat = (ray[:, None] * ng + gg)[keep]
+    return {k: cp.bincount(flat, weights=a[keep], minlength=nrad * ng).reshape(nrad, ng).astype(cp.float32)
+            for k, a in (("zh", zh), ("zv", zv), ("rz", rz), ("vz", vz), ("v2z", v2z))}
 
 
 # Range folding (the purple "RF" of a Doppler scan).  A Doppler cut's high PRF has a short unambiguous range
