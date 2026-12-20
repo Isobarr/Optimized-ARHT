@@ -471,3 +471,44 @@ def swaths_json(tracks, t: float | None = None) -> list:
             _CACHE[key] = got
         out.append({"id": tr.get("id"), "ef": ef, "active": bool(tr.get("active")) and t is None, "levels": got})
     return out
+
+
+# ----------------------------------------------------------------------------- casualties
+# per person living in a swath's EF band: (injured, killed).  Fewer where a tornado warning was out (people got to shelter).
+CASUALTY = {0: (0.0004, 0.0), 1: (0.002, 0.00002), 2: (0.008, 0.0003), 3: (0.03, 0.0025), 4: (0.1, 0.015), 5: (0.24, 0.04)}
+WARNED = (0.6, 0.5)                    # the share of the injuries and of the deaths that remain with a warning out
+
+
+def _poisson(lam: float, u: float) -> int:
+    """The u-quantile of a Poisson count with mean lam (so a bigger mean never gives fewer, for one fixed u)."""
+    if lam <= 0.0:
+        return 0
+    if lam > 40.0:
+        from statistics import NormalDist
+        return max(int(round(NormalDist().inv_cdf(min(max(u, 1e-6), 1 - 1e-6)) * lam ** 0.5 + lam)), 0)
+    k, p = 0, math.exp(-lam)
+    cdf = p
+    while cdf < u and k < 1000:
+        k += 1
+        p *= lam / k
+        cdf += p
+    return k
+
+
+def casualties(pts, towns, warned: bool = False, seed: int = 0) -> tuple:
+    """(injuries, deaths) of a track: the people in each EF band of its swath (``towns``: [{pop, x, y, r}] in metres) at CASUALTY's rates,
+    as a Poisson count that is the same for the same track (``seed``) and only grows as the track does."""
+    sw = build(pts)
+    if not sw.get("ok"):
+        return 0, 0
+    inj = dead = 0.0
+    for t in exposure(sw, [{"name": "", "state": "", **t} for t in towns]):
+        by = t["by_ef"]
+        for e in range(6):
+            people = t["pop"] * (by.get(e, 0.0) - by.get(e + 1, 0.0))
+            inj, dead = inj + people * CASUALTY[e][0], dead + people * CASUALTY[e][1]
+    if warned:
+        inj, dead = inj * WARNED[0], dead * WARNED[1]
+    import random
+    rng = random.Random(seed)
+    return _poisson(inj, rng.random()), _poisson(dead, rng.random())

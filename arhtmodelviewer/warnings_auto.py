@@ -545,23 +545,25 @@ class WarningCenter:
         """The storm's warning of this kind carried on (upgraded, extended or updated in place), or None when another
         covers it; otherwise (s, tags, the warnings to end once its new one is out) for a new polygon."""
         px, py = self._anchor(kind, s)
-        mine = [w for w in self.items if w["active"] and s["storm"] in w["storms"] and w["kind"] == kind]
+        mine = [w for w in self.items if w["active"] and s["storm"] in w["storms"] and w["kind"] == kind and not w.get("manual")]
         # a storm already inside a warning of this kind (or a higher one, for SPS / SVR) is covered by
         # it, whichever storm it was issued for: one polygon for a cluster, as forecasters draw them
         cover = [w for w in self.items if w["active"] and (_inside(w["poly"], px, py) or (
                      kind == "TOR" and w["kind"] == "TOR"
                      and math.hypot(w["anchor"][0] - px, w["anchor"][1] - py) < TOR_SAME))
                  and (w["kind"] == kind or (kind != "TOR" and RANK[w["kind"]] > RANK[kind]))]
+        if any(w.get("manual") and w["kind"] == kind and _inside(w["poly"], px, py) for w in cover):
+            return None                                 # a warning issued by hand covers it: left as the forecaster drew it
         if cover and not (mine and _inside(mine[-1]["poly"], px, py)):
             if kind != "TOR":
                 # one of its storms now: it is not ended under this one while it is still inside (_release)
                 for w in cover:
-                    if w["kind"] == kind and s["storm"] not in w["storms"] and _inside(w["poly"], px, py):
+                    if w["kind"] == kind and not w.get("manual") and s["storm"] not in w["storms"] and _inside(w["poly"], px, py):
                         w["storms"].append(s["storm"])
                 return None
             # a tornado warning it is inside carries on for it; one it is only near (TOR_SAME) is left to
             # its own storm and the new one is butted against it (_apart), never ended for this storm's sake
-            mine = [w for w in cover if w["kind"] == "TOR" and _inside(w["poly"], px, py)] or mine
+            mine = [w for w in cover if w["kind"] == "TOR" and not w.get("manual") and _inside(w["poly"], px, py)] or mine
         # an upgrade ends the storm's lower products (its SPS once it is warned, both once a tornado is)
         lower = [low for low in self.items
                  if low["active"] and s["storm"] in low["storms"] and RANK[low["kind"]] < RANK[kind]]
@@ -766,6 +768,53 @@ class WarningCenter:
                + (f" and {len(storms) - 4} more" if len(storms) > 4 else ""))
         self.sim.engine.note("warning", f"{self.code(w)} #{w['id']} for {who}{how} ({w['hazard']})")
 
+    # ------------------------------------------------------------------ the warning generator: a warning by hand
+    MANUAL_KINDS = {"SPS": "Special Weather Statement", "SVR": "Severe Thunderstorm Warning", "TOR": "Tornado Warning"}
+
+    def issue_manual(self, kind: str, tags: list, poly, minutes: float, t: float, now: float) -> dict:
+        """A warning issued by hand: ``kind`` (SPS, SVR, TOR) and ``tags`` (observed, PDS, emergency, considerable, destructive ...), the
+        polygon in metres, valid ``minutes`` from model time ``t``.  It is as the automatic ones are -- map, text product, placefile -- but
+        final: no storm is tied to it, so nothing upgrades, extends or ends it before its time; cancel() ends it."""
+        if kind not in self.MANUAL_KINDS:
+            raise ValueError(f"kind is one of {', '.join(self.MANUAL_KINDS)}")
+        poly = np.asarray(poly, dtype=float)
+        if poly.ndim != 2 or len(poly) < 3:
+            raise ValueError("a warning needs a polygon of at least three points")
+        c = poly.mean(axis=0)
+        inside = [s for s in (self.last_storms or []) if _inside(poly, s["x"], s["y"])]
+        s = max(inside, key=lambda s: (bool(s.get("tornado")), s.get("vrot", 0.0))) if inside else None
+        if s is None:                                   # no storm in it: the criteria's own numbers
+            s = dict(storm=-1, x=float(c[0]), y=float(c[1]), cx=float(c[0]), cy=float(c[1]), tx=float(c[0]), ty=float(c[1]), vx=10.0, vy=8.0,
+                     wind={"TOR": 20.0, "SVR": 27.0, "SPS": 22.0}[kind], hail={"TOR": 0.0, "SVR": 1.0, "SPS": 0.5}[kind], vrot=0.0, twind=0.0,
+                     tornado=False, dbz=50.0)
+        anchor = (float(s["tx"]), float(s["ty"])) if kind == "TOR" and inside else (float(c[0]), float(c[1]))
+        tags = [x for x in tags if x]
+        w = dict(id=self._next, kind=kind, tags=list(tags), storm=s["storm"], storms=[], t0=t, t1=t + float(minutes) * 60.0, wall0=now, wall1=None,
+                 active=True, poly=poly, anchor=anchor, hazard=self._hazard(kind, s, tags), manual=True)
+        self._observe(w, s)
+        cm = self.county_map()
+        if cm is not None:
+            try:
+                cov = cm.covered(poly)
+                w["counties"] = [(int(cc), p) for cc, _share, p in cov]
+                at = cm.at(float(anchor[0]), float(anchor[1]))
+                w["office_ci"] = at if at is not None else (cov[0][0] if cov else None)
+            except Exception:                           # noqa: BLE001 -- a warning without county names, never none
+                pass
+        self.items.append(w)
+        self._next += 1
+        self.sim.engine.note("warning", f"{self.code(w)} #{w['id']} issued by hand ({w['hazard']})")
+        return w
+
+    def cancel(self, wid: int, now: float) -> bool:
+        """End an active warning now (by hand)."""
+        for w in self.items:
+            if w["id"] == wid and w["active"]:
+                self._end(w, now)
+                self.sim.engine.note("warning", f"{self.code(w)} #{w['id']} cancelled")
+                return True
+        return False
+
     def _beside(self, kind: str, anchors, ending) -> bool:
         """Is every anchor inside or within EDGE_GRACE of an active warning of this kind (not one ``ending``)."""
         near = [np.asarray(w["poly"], dtype=float) for w in self.items
@@ -969,6 +1018,7 @@ class WarningCenter:
         return [dict(id=w["id"], code=self.code(w), kind=w["kind"], tags=w["tags"], storm=w["storm"],
                      storms=w["storms"], t0=w["t0"],
                      t1=w["t1"], active=w["active"], hazard=w["hazard"], impact=self._impact(w), source=self._source(w),
+                     manual=bool(w.get("manual")),
                      poly=[[round(float(x) / 1000, 2), round(float(y) / 1000, 2)] for x, y in w["poly"]])
                 for w in self.items]
 

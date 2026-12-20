@@ -510,6 +510,22 @@ class Handler(BaseHTTPRequestHandler):
                 except (KeyError, ValueError):
                     return self._error(400, "x0, y0, x1, y1 (world km)")
                 return self._json(chase.damage(sim, box, since))
+            if path == "/api/products/text":                 # a watch's or a mesoscale discussion's text (outlook.py)
+                sim = APP.sim
+                if sim is None:
+                    return self._error(404, "no run")
+                try:
+                    pid = int(q.get("id", 0))
+                except ValueError:
+                    return self._error(400, "id is a product's number")
+                product = "mcd" if q.get("kind") == "mcd" else "watch"
+                with sim.lock:
+                    p = sim.outlook.get(product, pid)
+                    text = sim.outlook.text(product, pid) if p is not None else None
+                    title = (f"Mesoscale Discussion {pid:04d}" if product == "mcd" else f"{p['kind']} watch {pid}") if p is not None else ""
+                if text is None:
+                    return self._error(404, "no such product")
+                return self._json({"id": pid, "kind": product, "title": title, "text": text})
             if path == "/api/lightning/strikes":
                 # the last hour's ground strikes for the radar map (lightning.py): [x km, y km, age s], the newest MAX_MAP first
                 sim = APP.sim
@@ -1313,6 +1329,13 @@ class Handler(BaseHTTPRequestHandler):
             from . import lsr
             host = self.headers.get("Host") or f"127.0.0.1:{_NET['port']}"
             return self._send(200, lsr.placefile(sim, f"http://{host}/poll/report-icons.png").encode(), "text/plain")
+        if parts[0].lower() == "watches.txt" and len(parts) == 1:
+            # watches and mesoscale discussions (outlook.py)
+            if sim is None:
+                return self._send(200, b"Title: OARHT watches and mesoscale discussions\nRefreshSeconds: 15\nThreshold: 999\n", "text/plain")
+            with sim.lock:
+                body = sim.outlook.placefile(sim.proj)
+            return self._send(200, body.encode(), "text/plain")
         if parts[0].lower() == "report-icons.png" and len(parts) == 1:
             from . import lsr
             return self._send(200, lsr.icon_sheet(), "image/png", cache=True)
@@ -1587,6 +1610,20 @@ class Handler(BaseHTTPRequestHandler):
                 box = body.get("box")
                 sim.settings["fire_area"] = [float(v) for v in box] if box else None
                 return self._json({"ok": True})
+            if path == "/api/warnings/issue":                # a warning by hand (km polygon)
+                try:
+                    pts = [[1000.0 * float(a), 1000.0 * float(b)] for a, b in body["poly"]]
+                    with sim.lock:
+                        w = sim.warnings.issue_manual(str(body.get("kind") or "TOR"), [str(t) for t in body.get("tags") or []], pts,
+                                                      min(max(float(body.get("minutes") or 30.0), 5.0), 240.0), float(sim.engine.t), time.time())
+                        code = sim.warnings.code(w)
+                except (KeyError, ValueError, TypeError) as e:
+                    return self._error(400, str(e))
+                return self._json({"id": w["id"], "code": code})
+            if path == "/api/warnings/cancel":
+                with sim.lock:
+                    ok = sim.warnings.cancel(int(body.get("id", 0)), time.time())
+                return self._json({"ok": ok})
             if path == "/api/run/start":
                 sim.start()
                 sim.resume()

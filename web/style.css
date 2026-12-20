@@ -859,3 +859,4 @@ svg.dial:hover .dial-face { stroke: var(--accent-line); }
 .dial-hub { fill: var(--text); }
 svg.dial.empty .dial-hand { opacity: .18; }
 .dial-val { min-width: 34px; font-size: 12px; color: var(--text); font-variant-numeric: tabular-nums; }
+.rpt-pre { max-height: 220px; overflow: auto; margin: 6px 0 0; font: 11px/1.4 Consolas, monospace; white-space: pre-wrap; }

@@ -3,8 +3,10 @@ the National Weather Service's Local Storm Reports: one icon per report where th
 tornado was, hail and wind where the chaser met them), the hail size or gust beside it, and on hover the event, its
 local time, where (miles and direction from the nearest town, the county), who reported it and their remark.
 
-The icons (/poll/report-icons.png, drawn here) are the page's: a dark disc ringed in the kind's colour (SPC's red
-tornado, green hail, blue wind; grey wall cloud, orange rotating wall cloud, yellow funnel cloud) with a white glyph.
+The icons (/poll/report-icons.png, drawn here) are GR2Analyst's storm-report look: a purple rounded tile with a white funnel for
+a tornado, an orange tile with a white four-point star for hail (a red one from 2 in, the significant-hail size) with the size
+printed in its foot, a green triangle with the gust in it for wind; the wall cloud, rotating wall cloud and funnel cloud are
+tiles of their own colour with a white glyph.
 """
 from __future__ import annotations
 
@@ -15,46 +17,66 @@ import numpy as np
 from .metars import _segment, _triangle, png
 
 ICON = 32
-# kind: (icon number, ring colour, the LSR's event name)
-KINDS = {"tornado": (1, (255, 43, 43), "TORNADO"), "hail": (2, (46, 204, 113), "HAIL"),
-         "wind": (3, (74, 163, 255), "TSTM WND GST"), "wall": (4, (159, 179, 200), "WALL CLOUD"),
-         "rotwall": (5, (255, 154, 46), "WALL CLOUD"), "funnel": (6, (255, 224, 102), "FUNNEL CLOUD")}
+BIG_HAIL = 2.0                                       # in: from here the hail's tile is red (SPC's significant hail)
+# kind: (icon number, tile colour, the LSR's event name); the red hail tile is icon 7
+KINDS = {"tornado": (1, (192, 0, 192), "TORNADO"), "hail": (2, (255, 110, 5), "HAIL"),
+         "wind": (3, (64, 255, 64), "TSTM WND GST"), "wall": (4, (120, 140, 160), "WALL CLOUD"),
+         "rotwall": (5, (255, 154, 46), "WALL CLOUD"), "funnel": (6, (232, 190, 40), "FUNNEL CLOUD")}
+HAIL_BIG = (7, (220, 25, 0))
+SHEET_ICONS = 7
+# the tornado's glyph: (y, centre x, half length) of each bar, top to bottom, in icon px about the centre (app.js tornadoIcon draws the same)
+TORNADO_BARS = ((-7.0, 0.0, 7.4), (-3.5, 0.9, 5.4), (0.0, 1.6, 3.6), (3.5, 1.2, 2.0), (7.0, 0.0, 0.7))
+
+
+def _box(xx, yy, c, hw, hh, r):
+    """Coverage (0..1) of a rounded box of half-sizes hw x hh and corner radius r about (c, c), in supersampled pixels."""
+    qx, qy = np.abs(xx - c) - (hw - r), np.abs(yy - c) - (hh - r)
+    sdf = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r
+    return sdf
 
 
 def _icon(kind: str, ss: int = 4) -> np.ndarray:
     n = ICON * ss
     c = n / 2.0
     yy, xx = np.mgrid[0:n, 0:n] + 0.5
-    r = np.hypot(xx - c, yy - c)
-    body = np.clip(13.0 * ss + 0.5 - r, 0.0, 1.0)
-    ring = np.clip(1.3 * ss + 0.5 - np.abs(r - 12.0 * ss), 0.0, 1.0)
     ink = np.zeros((n, n))
     P = lambda x, y: (c + x * ss, c + y * ss)
     line = lambda a, b, w=1.7: _segment(ink, P(*a), P(*b), w * ss, 1.0)
-    if kind == "tornado":                                     # a funnel under the cloud base
-        line((-7, -6), (7, -6))
-        _triangle(ink, [P(-5.5, -4), P(5.5, -4), P(0.5, 7.5)], 1.0)
-    elif kind == "hail":                                      # three stones
-        for dx, dy, rr in ((-3.5, -2.5, 2.4), (3.0, -1.8, 2.4), (-0.3, 3.4, 2.6)):
-            np.maximum(ink, np.clip(rr * ss + 0.5 - np.hypot(xx - c - dx * ss, yy - c - dy * ss), 0.0, 1.0), out=ink)
-    elif kind == "wind":                                      # three streaks
-        for y, w in ((-3.8, 8.0), (0.0, 10.0), (3.8, 7.0)):
-            line((-5.5, y), (-5.5 + w, y))
-    elif kind == "funnel":                                    # a funnel that stops short of the ground
-        line((-6.5, -5), (6.5, -5))
-        _triangle(ink, [P(-4.5, -3.5), P(4.5, -3.5), P(0.0, 3.0)], 1.0)
-    else:                                                     # a wall cloud: a block lowered under the base
-        line((-7.5, -4.5), (7.5, -4.5))
-        _triangle(ink, [P(-3.5, -4.5), P(3.5, -4.5), P(3.5, 1.5)], 1.0)
-        _triangle(ink, [P(-3.5, -4.5), P(3.5, 1.5), P(-3.5, 1.5)], 1.0)
-        if kind == "rotwall":                                 # turning: an arc round it
+    col = np.array(KINDS["hail" if kind == "hail_big" else kind][1] if kind != "hail_big" else HAIL_BIG[1], float)
+    bw = 1.3 * ss                                                         # the black border
+    if kind == "wind":                                                    # a triangle point up
+        outer, inner = np.zeros((n, n)), np.zeros((n, n))
+        _triangle(outer, [P(0, -12.5), P(13, 10.5), P(-13, 10.5)], 1.0)
+        _triangle(inner, [P(0, -9.2), P(10.2, 8.4), P(-10.2, 8.4)], 1.0)
+    else:
+        tall = kind in ("hail", "hail_big")
+        sdf = _box(xx, yy, c, 11.5 * ss, (14.5 if tall else 11.5) * ss, 3.2 * ss)
+        outer = np.clip(0.5 - sdf, 0.0, 1.0)
+        inner = np.clip(0.5 - (sdf + bw), 0.0, 1.0)
+    if kind in ("hail", "hail_big"):                                      # a four-point star above the size
+        r = 6.6 * ss
+        ax, ay = np.abs(xx - c) / r, np.abs(yy - c + 5.2 * ss) / r
+        d = (ax ** 0.6 + ay ** 0.6) ** (1.0 / 0.6)
+        ink = np.maximum(ink, np.clip((1.0 - d) * r / 1.6 + 0.5, 0.0, 1.0))
+    elif kind == "tornado":                                               # a funnel of stacked bars, narrowing as it bends down
+        for y, x, hw in TORNADO_BARS:
+            line((x - hw, y), (x + hw, y), 2.4)
+    elif kind == "wind":                                                  # the gust goes in the triangle as text
+        pass
+    elif kind == "funnel":                                                # a funnel that stops short of the ground
+        line((-6.5, -6), (6.5, -6))
+        _triangle(ink, [P(-4.8, -4.5), P(4.8, -4.5), P(0.0, 5.5)], 1.0)
+    else:                                                                 # a wall cloud: a block lowered under the base
+        line((-7.5, -5.5), (7.5, -5.5))
+        _triangle(ink, [P(-3.8, -5.5), P(3.8, -5.5), P(3.8, 1.0)], 1.0)
+        _triangle(ink, [P(-3.8, -5.5), P(3.8, 1.0), P(-3.8, 1.0)], 1.0)
+        if kind == "rotwall":                                             # turning: an arc round it
             a = np.radians(np.linspace(200.0, 470.0, 10))
             for a0, a1 in zip(a[:-1], a[1:]):
-                line((7.5 * np.cos(a0), -0.5 + 7.5 * np.sin(a0)), (7.5 * np.cos(a1), -0.5 + 7.5 * np.sin(a1)), 1.4)
-    col = np.array(KINDS[kind][1], float)
-    rgb = np.array([10.0, 12.0, 16.0]) * (1.0 - ring[..., None]) + col * ring[..., None]
-    rgb = rgb * (1.0 - ink[..., None]) + 255.0 * ink[..., None]
-    a = np.maximum(body * 0.92, np.maximum(ring, ink))
+                line((8.0 * np.cos(a0), -1.0 + 8.0 * np.sin(a0)), (8.0 * np.cos(a1), -1.0 + 8.0 * np.sin(a1)), 1.4)
+    rgb = np.zeros((n, n, 3)) * (1.0 - outer[..., None]) + col * inner[..., None]
+    rgb = rgb * (1.0 - ink[..., None] * inner[..., None]) + 255.0 * (ink * inner)[..., None]
+    a = outer
     out = np.concatenate([rgb, a[..., None] * 255.0], axis=2).reshape(ICON, ss, ICON, ss, 4).mean(axis=(1, 3))
     return np.rint(out).astype(np.uint8)
 
@@ -66,7 +88,7 @@ def icon_sheet() -> bytes:
     """The placefile's icons in one row (PNG), numbered as KINDS."""
     global _SHEET
     if _SHEET is None:
-        order = sorted(KINDS, key=lambda k: KINDS[k][0])
+        order = sorted(KINDS, key=lambda k: KINDS[k][0]) + ["hail_big"]
         _SHEET = png(np.concatenate([_icon(k) for k in order], axis=1))
     return _SHEET
 
@@ -111,10 +133,12 @@ def placefile(sim, icon_url: str, refresh: int = 15) -> str:
                                         f"Source: {q.get('who', '')} ({q.get('name', '')})",
                                         remark[:1].upper() + remark[1:] + "." if remark else "") if s)
         hover = hover.replace('"', "'")
-        lines += [f"Object: {la:.4f},{lo:.4f}", "Threshold: 999", f'Icon: 0,0,000,1,{KINDS[kind][0]},"{hover}"']
-        if kind == "hail" and q.get("hail"):
-            lines += ["Color: 46 204 113", f'Text: 22, 0, 1, "{float(q["hail"]):.2f}"']
-        elif kind == "wind" and q.get("mph"):
-            lines += ["Color: 74 163 255", f'Text: 22, 0, 1, "{int(q["mph"])}"']
+        hail = float(q["hail"]) if kind == "hail" and q.get("hail") else 0.0
+        num = KINDS[kind][0] if not hail else (HAIL_BIG[0] if hail >= BIG_HAIL else KINDS["hail"][0])
+        lines += [f"Object: {la:.4f},{lo:.4f}", "Threshold: 999", f'Icon: 0,0,000,1,{num},"{hover}"']
+        if hail:                                                # the size in the tile's foot: black on orange, white on red
+            lines += ["Color: " + ("255 255 255" if hail >= BIG_HAIL else "0 0 0"), f'Text: 0, -9, 2, "{hail:g}"']
+        elif kind == "wind" and q.get("mph"):                   # the gust in the triangle
+            lines += ["Color: 0 0 0", f'Text: 0, -3, 2, "{int(q["mph"])}"']
         lines.append("End:")
     return "\n".join(lines) + "\n"

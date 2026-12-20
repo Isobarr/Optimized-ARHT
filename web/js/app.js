@@ -1623,6 +1623,7 @@ function drawOverlay(g, m) {
   if ($('showTorTracks').checked && run && run.tornado_tracks && !S.detached) drawTornadoTracks(g, m, run.tornado_tracks);
   REPORT_HIT = [];
   if (run && !S.detached && S.live) { drawStormReports(g, m, run.storm_reports); drawTornadoReports(g, m, run.tornado_reports); }   // chasers' reports
+  if (run && !S.detached) drawProducts(g, m, run);              // watches and mesoscale discussions
   // radars, storm starts and zones: the run's while it runs, else the setup's (what the next run gets)
   const live = runActive() ? run : null;
   const radars = live ? live.radars : S.setup.radars.map(r => {
@@ -1740,6 +1741,7 @@ function drawTornadoTracks(g, m, tracks) {
   const fr = S.frames.length ? S.frames[S.frameIdx < 0 ? S.frames.length - 1 : Math.min(S.frameIdx, S.frames.length - 1)] : null;
   const tNow = fr && !S.live ? fr.t : Infinity;
   g.save(); g.lineCap = 'round'; g.lineJoin = 'round';
+  TRACK_HIT = [];
   for (const tr of tracks) {
     const pts = tr.pts.filter(p => p[0] <= tNow + 1);
     if (pts.length < 2) continue;
@@ -1753,6 +1755,7 @@ function drawTornadoTracks(g, m, tracks) {
       g.strokeStyle = EF_COLORS[ef]; g.lineWidth = 2 + 1.2 * ef;
       g.beginPath(); g.moveTo(scr[i][0], scr[i][1]); g.lineTo(scr[i + 1][0], scr[i + 1][1]); g.stroke();
     }
+    for (let i = 0; i < scr.length; i += 3) TRACK_HIT.push({ x: scr[i][0], y: scr[i][1], trk: tr });             // a click on the path
     const efMax = Math.max(...pts.map(p => p[3]));
     const [sx, sy] = scr[0], [ex, ey] = scr[scr.length - 1];
     g.fillStyle = '#fff'; g.beginPath(); g.arc(sx, sy, 3, 0, 7); g.fill();
@@ -1779,24 +1782,51 @@ const REP_ON = (() => {                                // which kinds show (the 
   return Object.fromEntries(REP_SWITCH.map(([, n]) => [n, k[n] !== false]));
 })();
 const repKind = q => (q.kind === 'rotwall' ? 'wall' : q.kind);
-let REPORT_HIT = [], reportOpen = null, reportKey = '', photoBusy = false;
+let TRACK_HIT = [], REPORT_HIT = [], reportOpen = null, reportKey = '', photoBusy = false;
 
-function stormIcon(g, x, y, s, kind) {
-  const col = STORM_COL[kind];
-  g.save(); g.translate(x, y);
-  g.fillStyle = 'rgba(8,10,14,.92)'; g.strokeStyle = col; g.lineWidth = 1.8;
-  g.beginPath(); g.arc(0, 0, s, 0, 7); g.fill(); g.stroke();
-  g.fillStyle = '#fff'; g.strokeStyle = '#fff'; g.lineCap = 'round'; g.lineWidth = 1.3;
-  if (kind === 'hail') { for (const [dx, dy, r] of [[-3.2, -2.5, 1.9], [2.8, -1.6, 1.9], [-0.4, 3, 2.2]]) { g.beginPath(); g.arc(dx, dy, r, 0, 7); g.fill(); } }
-  else if (kind === 'wind') { for (const [yy, w] of [[-3.4, 7], [0, 9], [3.4, 6]]) { g.beginPath(); g.moveTo(-5, yy); g.lineTo(-5 + w, yy); g.stroke(); } }
-  else if (kind === 'funnel') {                                               // a funnel that stops short of the ground
-    g.beginPath(); g.moveTo(-5.5, -4); g.lineTo(5.5, -4); g.stroke();
-    g.beginPath(); g.moveTo(-3.6, -2.6); g.lineTo(3.6, -2.6); g.lineTo(0.9, 2.2); g.lineTo(-0.3, 4.2); g.lineTo(-0.9, 2.2); g.closePath(); g.fill();
-  } else {                                                                    // a wall cloud: a block lowered under the cloud base (rotating: an arrow round it)
-    g.beginPath(); g.moveTo(-6, -3.5); g.lineTo(6, -3.5); g.stroke();
-    g.fillRect(-3, -3.5, 6, 4.4);
-    if (kind === 'rotwall') { g.strokeStyle = col; g.lineWidth = 1.3; g.beginPath(); g.arc(0, 0.6, 5.2, 0.4, 4.6); g.stroke();
-      g.fillStyle = col; g.beginPath(); g.moveTo(-3.6, 4.2); g.lineTo(-6.4, 4.4); g.lineTo(-4.4, 1.8); g.closePath(); g.fill(); }
+// GR2Analyst's storm-report look: an orange tile with a white four-point star for hail (red from 2 in) with the size in its foot, a green
+// triangle with the gust in it for wind, a tile of its own colour with a white glyph for a wall cloud, rotating wall cloud or funnel cloud
+const REPORT_TILE = { hail: '#ff6e05', hailBig: '#dc1900', wind: '#40ff40', wall: '#788ca0', rotwall: '#ff9a2e', funnel: '#e8be28', tornado: '#c000c0' };
+const BIG_HAIL = 2.0;
+const TORNADO_BARS = [[-7, 0, 7.4], [-3.5, 0.9, 5.4], [0, 1.6, 3.6], [3.5, 1.2, 2.0], [7, 0, 0.7]];   // [y, centre x, half length], as lsr.py
+function tile(g, w, h, r, fill) {
+  g.beginPath(); g.roundRect ? g.roundRect(-w / 2, -h / 2, w, h, r) : g.rect(-w / 2, -h / 2, w, h);
+  g.fillStyle = fill; g.fill(); g.lineWidth = 1.5; g.strokeStyle = '#000'; g.stroke();
+}
+function star(g, cx, cy, r) {                       // the four-point sparkle: |x|^0.6 + |y|^0.6 = r^0.6
+  g.beginPath();
+  for (let i = 0; i <= 48; i++) {
+    const a = i / 48 * Math.PI * 2, c = Math.cos(a), sn = Math.sin(a);
+    const px = cx + r * Math.sign(c) * Math.pow(Math.abs(c), 3.33), py = cy + r * Math.sign(sn) * Math.pow(Math.abs(sn), 3.33);
+    i ? g.lineTo(px, py) : g.moveTo(px, py);
+  }
+  g.closePath(); g.fillStyle = '#fff'; g.fill();
+}
+function stormIcon(g, x, y, s, kind, q) {
+  const k = s / 11.5;
+  g.save(); g.translate(x, y); g.scale(k, k);
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  if (kind === 'hail') {
+    const big = q && q.hail >= BIG_HAIL;
+    tile(g, 23, 29, 3.2, big ? REPORT_TILE.hailBig : REPORT_TILE.hail);
+    star(g, 0, -5.2, 6.6);
+    if (q && q.hail) { g.font = '11px Arial, sans-serif'; g.fillStyle = big ? '#fff' : '#000'; g.fillText(String(+q.hail.toFixed(2)), 0, 9.5); }
+  } else if (kind === 'wind') {
+    g.beginPath(); g.moveTo(0, -12.5); g.lineTo(13, 10.5); g.lineTo(-13, 10.5); g.closePath();
+    g.fillStyle = REPORT_TILE.wind; g.fill(); g.lineWidth = 1.5; g.strokeStyle = '#000'; g.stroke();
+    if (q && q.mph) { g.font = '10px Arial, sans-serif'; g.fillStyle = '#000'; g.fillText(String(q.mph), 0, 3.5); }
+  } else {
+    tile(g, 23, 23, 3.2, REPORT_TILE[kind] || REPORT_TILE.wall);
+    g.fillStyle = '#fff'; g.strokeStyle = '#fff'; g.lineWidth = 1.7;
+    if (kind === 'funnel') {                                            // a funnel that stops short of the ground
+      g.beginPath(); g.moveTo(-6.5, -6); g.lineTo(6.5, -6); g.stroke();
+      g.beginPath(); g.moveTo(-4.8, -4.5); g.lineTo(4.8, -4.5); g.lineTo(0, 5.5); g.closePath(); g.fill();
+    } else {                                                            // a wall cloud: a block lowered under the base (rotating: an arc round it)
+      g.beginPath(); g.moveTo(-7.5, -5.5); g.lineTo(7.5, -5.5); g.stroke();
+      g.fillRect(-3.8, -5.5, 7.6, 6.5);
+      if (kind === 'rotwall') { g.lineWidth = 1.4; g.beginPath(); g.arc(0, -1, 8, 3.5, 8.2); g.stroke(); }
+    }
   }
   g.restore();
 }
@@ -1811,8 +1841,8 @@ function drawStormReports(g, m, list) {
     if (x < -40 || y < -40 || x > m.W + 40 || y > m.H + 40) continue;
     const last = newest.get(key(q)) === q;
     g.globalAlpha = last ? 1 : 0.55;
-    stormIcon(g, x, y, last ? 10 : 8, q.kind);
-    if (last) {
+    stormIcon(g, x, y, last ? 11.5 : 9, q.kind, q);
+    if (last && q.kind !== 'hail' && q.kind !== 'wind') {
       const t = q.kind === 'hail' ? `${q.hail.toFixed(2)} in` : q.kind === 'wind' ? `${q.mph} mph` : STORM_NAME[q.kind];
       g.font = '700 10px Inter, Segoe UI, sans-serif';
       const w = g.measureText(t).width + 10;
@@ -1826,15 +1856,12 @@ function drawStormReports(g, m, list) {
 }
 // a tornado icon: a dark tile with the stage's colour round it and a white funnel under a cloud base
 function tornadoIcon(g, x, y, s, col, lead) {
-  g.save(); g.translate(x, y);
-  g.fillStyle = 'rgba(8,10,14,.92)'; g.strokeStyle = col; g.lineWidth = lead ? 2.6 : 1.8;
-  g.beginPath(); g.roundRect ? g.roundRect(-s, -s, 2 * s, 2 * s, 5) : g.rect(-s, -s, 2 * s, 2 * s); g.fill(); g.stroke();
-  const k = s / 11;
-  g.fillStyle = '#fff'; g.strokeStyle = '#fff'; g.lineWidth = 1.2 * k; g.lineCap = 'round';
-  g.beginPath(); g.moveTo(-8 * k, -6.5 * k); g.lineTo(8 * k, -6.5 * k); g.stroke();                 // the cloud base
-  g.beginPath(); g.moveTo(-6 * k, -4.5 * k); g.lineTo(6 * k, -4.5 * k); g.lineTo(2.2 * k, 0); g.lineTo(3 * k, 3.4 * k);
-  g.lineTo(0.2 * k, 7 * k); g.lineTo(-1.2 * k, 3.6 * k); g.lineTo(-2.6 * k, 0); g.closePath(); g.fill();       // the funnel
-  g.fillStyle = col; g.fillRect(-4 * k, 7.2 * k, 8 * k, 1.4 * k);                                           // the debris cloud
+  const k = s / 11.5;
+  g.save(); g.translate(x, y); g.scale(k, k);
+  tile(g, 23, 23, 3.2, REPORT_TILE.tornado);
+  g.strokeStyle = '#fff'; g.lineWidth = 2.4; g.lineCap = 'round';   // the funnel: stacked bars narrowing as it bends down (lsr.TORNADO_BARS)
+  for (const [yy, cx, hw] of TORNADO_BARS) { g.beginPath(); g.moveTo(cx - hw, yy); g.lineTo(cx + hw, yy); g.stroke(); }
+  if (lead) { g.fillStyle = col; g.strokeStyle = '#000'; g.lineWidth = 1.2; g.beginPath(); g.arc(9, 9, 3.4, 0, 7); g.fill(); g.stroke(); }   // its stage's colour
   g.restore();
 }
 // each chaser's latest report where they stand, a dashed line to the tornado; the newest one labelled
@@ -1871,10 +1898,69 @@ function drawTornadoReports(g, m, list) {
   }
   g.restore();
 }
+// ------------------------------------------------------------------ watches and mesoscale discussions (outlook.py), and the warning generator
+const WATCH_COL = { TOR: '#ff3030', PDS_TOR: '#ff00c8', SVR: '#40aaff', MCD: '#e8c36a', FAM: '#ff0050' };
+const pcol = (key, p) => WATCH_COL[key === 'mcd' ? (p.kind === 'FAM' ? 'FAM' : 'MCD') : p.kind];
+function drawProducts(g, m, run) {
+  g.save();
+  const path = r => { g.beginPath(); r.forEach(([x, y], i) => { const [px, py] = m.toScreen(x, y); i ? g.lineTo(px, py) : g.moveTo(px, py); }); g.closePath(); };
+  for (const [list, key] of [[run.mcds, 'mcd'], [run.watches, 'watch']]) for (const p of list || []) {
+    if (!p.active) continue;
+    const col = pcol(key, p), rings = key === 'watch' && p.rings.length ? p.rings.flat() : [p.poly];     // a watch is its counties
+    g.strokeStyle = col; g.fillStyle = col; g.lineWidth = key === 'mcd' ? 2.5 : 2; g.setLineDash(key === 'mcd' ? [8, 5] : []);
+    for (const r of rings) { path(r); if (key === 'watch') { g.globalAlpha = 0.1; g.fill(); g.globalAlpha = 1; } g.stroke(); }
+    g.setLineDash([]);
+    const pts = p.poly.map(([x, y]) => m.toScreen(x, y)), cx = pts.reduce((a, q) => a + q[0], 0) / pts.length, cy = pts.reduce((a, q) => a + q[1], 0) / pts.length;
+    const t = key === 'mcd' ? `MD ${String(p.id).padStart(4, '0')}${p.kind === 'FAM' ? ' PDS' : ''}` : `${p.short} ${p.id}`;
+    g.font = 'bold 11px Arial'; const w = g.measureText(t).width + 10;
+    g.fillStyle = 'rgba(8,10,14,.85)'; g.fillRect(cx - w / 2, cy - 9, w, 18); g.fillStyle = col; g.fillText(t, cx - w / 2 + 5, cy + 4);
+    REPORT_HIT.push({ x: cx, y: cy, prod: { key, p } });
+  }
+  if (WG.poly.length) {                                        // the warning being drawn: a small box at every click
+    g.strokeStyle = g.fillStyle = '#fff'; g.lineWidth = 2; g.setLineDash([6, 4]); path(WG.poly); g.stroke(); g.setLineDash([]);
+    for (const [x, y] of WG.poly) { const [px, py] = m.toScreen(x, y); g.fillRect(px - 4, py - 4, 8, 8); }
+  }
+  g.restore();
+}
+async function productCard({ key, p }) {
+  const rows = [['tor1', '1+ tornadoes'], ['tor2', '2+ tornadoes'], ['strong1', '1+ strong (EF2-EF5) tornadoes'], ['viol1', '1+ violent (EF4-EF5) tornadoes'],
+    ['wind10', '10+ severe wind events'], ['sigwind1', '1+ wind events > 65 kt'], ['hail10', '10+ severe hail events'], ['sighail1', '1+ hail events ≥ 2 in'], ['comb6', '6+ combined hail/wind events']];
+  rptCard(`<b style="color:${pcol(key, p)}">${key === 'mcd' ? p.name + ' ' + String(p.id).padStart(4, '0') : p.name + ' ' + p.id}</b>`,
+    (key === 'watch' ? `<table class="rpt-meta">${rows.map(([k, l]) => `<tr><td>${l}</td><td><b>${p.probs[k]}%</b></td><td>${p.cats[k]}</td></tr>`).join('')}</table>`
+      : p.why ? `<div class="rpt-desc">Why: ${p.why.map(esc).join('<br>')}</div>` : `<div class="rpt-desc">Probability of watch issuance: ${p.wp}%</div>`) + '<pre class="rpt-pre">…</pre>');
+  try { $('rptCard').querySelector('pre').textContent = (await (await api(`/api/products/text?kind=${key}&id=${p.id}`)).json()).text; } catch (e) { /* no text */ }
+}
+const WG = { poly: [], timer: 0 };
+const WG_TYPES = { TOR: ['Tornado Warning', 'TOR', []], TORR: ['Tornado Warning (observed)', 'TOR', ['observed']], TORP: ['PDS Tornado Warning', 'TOR', ['observed', 'PDS']],
+  TORE: ['Tornado Emergency', 'TOR', ['observed', 'PDS', 'emergency']], SVR: ['Severe Thunderstorm Warning', 'SVR', []], SVRC: ['SVR (considerable)', 'SVR', ['considerable']],
+  SVRD: ['SVR (destructive)', 'SVR', ['destructive']], SPS: ['Special Weather Statement', 'SPS', []] };
+function warnGen(on) {                                         // the warning generator: pick the type, click the corners, Enter issues
+  const c = $('warnGen');
+  if (c || on === false) { c && c.remove(); clearInterval(WG.timer); WG.poly = []; map.redraw(); return; }
+  const d = document.createElement('div'); d.id = 'warnGen'; d.className = 'rpt-card'; d.style.cssText = 'left:12px;right:auto';
+  d.innerHTML = `<div class="cyc-head"><b>Warning generator</b><button class="cyc-x" title="Close">✕</button></div>
+    <select id="wgType">${Object.entries(WG_TYPES).map(([k, v]) => `<option value="${k}">${v[0]}</option>`).join('')}</select>
+    <label>valid <input id="wgMin" type="number" value="30" min="5" max="240" style="width:52px"> min</label>
+    <div class="rpt-meta">Click the corners on the map · Enter issues · Esc clears</div><div id="wgList"></div>`;
+  document.body.appendChild(d); d.querySelector('.cyc-x').onclick = () => warnGen(false);
+  wgList(); WG.timer = setInterval(wgList, 1500);                 // only while the panel is open
+}
+document.addEventListener('keydown', async e => {
+  if (!$('warnGen') || !['Enter', 'Escape'].includes(e.key)) return;
+  if (e.key === 'Escape') { WG.poly = []; map.redraw(); return; }
+  if (WG.poly.length < 3) return;
+  const [, kind, tags] = WG_TYPES[$('wgType').value];
+  try { await api('/api/warnings/issue', { kind, tags, minutes: +$('wgMin').value, poly: WG.poly }); WG.poly = []; map.redraw(); } catch (err) { alert('Warning: ' + err.message); }
+});
+function wgList() {                                           // the warnings issued by hand, to cancel
+  const l = $('wgList'); if (!l) return;
+  l.innerHTML = (S.run && S.run.warnings || []).filter(w => w.manual && w.active).map(w => `${w.code} #${w.id} <button data-id="${w.id}">Cancel</button>`).join('<br>');
+  l.querySelectorAll('button').forEach(b => b.onclick = () => api('/api/warnings/cancel', { id: +b.dataset.id }));
+}
 // the report under a click on the map (world km), or null
 function reportAt(x, y) {
   const [px, py] = map.toScreen(x, y);
-  const hit = REPORT_HIT.map(h => [Math.hypot(h.x - px, h.y - py), h]).filter(h => h[0] <= 16).sort((p, q) => p[0] - q[0])[0];
+  const hit = REPORT_HIT.concat(TRACK_HIT).map(h => [Math.hypot(h.x - px, h.y - py), h]).filter(h => h[0] <= (h.trk ? 10 : 16)).sort((p, q) => p[0] - q[0])[0];
   return hit ? hit[1] : null;
 }
 function rptCard(head, body) {
@@ -1891,6 +1977,14 @@ function stormCard(q) {
   rptCard(`<b style="color:${STORM_COL[q.kind]}">${STORM_NAME[q.kind] || 'Report'}</b>`,
     `<div class="rpt-desc">${esc(q.desc)}</div><div class="rpt-meta"><b>${esc(q.name)}</b> · ${esc(q.who)}</div>
      <div class="rpt-meta">${q.road ? 'On the road near' : 'Near'} ${esc(q.town)} · ${Math.round(q.t / 60)} min</div>${why}`);
+}
+function trackCard(tr) {                     // a tornado track's card (a click on its path): rating, wind, length, casualties
+  reportOpen = null;
+  let km = 0;
+  for (let i = 1; i < tr.pts.length; i++) km += Math.hypot(tr.pts[i][1] - tr.pts[i - 1][1], tr.pts[i][2] - tr.pts[i - 1][2]);
+  rptCard(`<b style="color:${EF_COLORS[tr.ef]}">Tornado #${tr.id} · EF${tr.ef}</b>`,
+    `<div class="rpt-meta">Peak wind ${tr.mph} mph · ${(km / 1.609).toFixed(1)} mi long · ${Math.round((tr.t1 - tr.t0) / 60)} min on the ground${tr.active ? ' (still down)' : ''}</div>
+     <div class="rpt-meta">${tr.inj} injured · ${tr.dead} killed</div>`);
 }
 function reportCard(tid) {                  // a tornado's card: its stage, the photo, every chaser's reports (newest first)
   const r = S.run && (S.run.tornado_reports || []).find(q => q.tid === tid);
@@ -2071,7 +2165,7 @@ async function onMapClick(x, y) {
   if (S.tool === 'tclow') { try { await Trop.place(x, y); } catch (e) { alert('Surface low: ' + e.message); } return; }
   if (S.tool === 'pan') {
     const rep = reportAt(x, y);
-    if (rep) { if (rep.storm) stormCard(rep.storm); else { reportKey = ''; reportCard(rep.tid); } return; }
+    if (rep) { if (rep.trk) trackCard(rep.trk); else if (rep.prod) productCard(rep.prod); else if (rep.storm) stormCard(rep.storm); else { reportKey = ''; reportCard(rep.tid); } return; }
     const st = Metar.hit(x, y);
     if (st) { Metar.card(st.icao); return; }
     Trop.card(Trop.hit(x, y));
@@ -2897,6 +2991,13 @@ function bindUI() {
   $('showWarnings').onchange = () => map.redraw();
   $('showLightning').onchange = () => { if ($('showLightning').checked) fetchLightning(); else map.redraw(); };
   $('showLightningAll').onchange = () => map.redraw();
+  $('toolWarnGen').onclick = warnGen;
+  $('map').addEventListener('click', e => {                          // while the generator is open a click adds a corner
+    if (!$('warnGen')) return;
+    e.stopImmediatePropagation();
+    const r = $('map').getBoundingClientRect();
+    WG.poly.push(map.toWorld(e.clientX - r.left, e.clientY - r.top)); map.redraw();
+  }, true);
   setInterval(fetchLightning, 4000);
   setInterval(() => { if ($('showLightning').checked && lightningFlashing()) map.redraw(); }, 250);       // the flashes fading out
   for (const [id, kind] of REP_SWITCH) {              // the Reports menu: which chasers' reports show

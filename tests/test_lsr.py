@@ -41,13 +41,13 @@ class LocalStormReportTests(unittest.TestCase):
                      "Cone tornado producing possible EF2 damage. Tornado 2.2 mi northwest of the reporter."):
             self.assertIn(part, tor)
         self.assertIn("HAIL", icons[2][1])
-        self.assertIn('Text: 22, 0, 1, "1.75"', text)
+        self.assertIn('Text: 0, -9, 2, "1.75"', text)               # the size in the tile's foot, black on the orange tile
         self.assertEqual(text.count("\nEnd:"), 3)
 
     def test_icon_sheet_and_the_polling_feed(self):
         sheet = lsr.icon_sheet()
         self.assertEqual(sheet[:8], b"\x89PNG\r\n\x1a\n")
-        self.assertEqual(struct.unpack(">II", sheet[16:24]), (6 * lsr.ICON, lsr.ICON))
+        self.assertEqual(struct.unpack(">II", sheet[16:24]), (lsr.SHEET_ICONS * lsr.ICON, lsr.ICON))
         from arhtmodelviewer import server
         http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         thread = threading.Thread(target=lambda: http.serve_forever(poll_interval=.01), daemon=True)

@@ -545,6 +545,8 @@ class Simulation:
         from .rotation import RotationFinder
         self.rotations = RotationFinder()       # the storms' rotations, for wall cloud and funnel reports (rotation.py)
         self.reports = TornadoReports(self)     # the chasers' tornado, hail, wind and cloud reports (reports.py)
+        from .outlook import Outlook
+        self.outlook = Outlook(self)            # watches and mesoscale discussions (outlook.py)
         self.report_photos: dict = {}           # report id -> JPEG bytes (the 3-D view's photo of the tornado)
         self._reports_failed: set = set()       # which of the two steps has logged its failure (_reports_step)
         from .lightning import LightningLog
@@ -1964,6 +1966,10 @@ class Simulation:
                                 self._reports_step(eng)
                                 if not self._hurricane().get("on"):      # no SVR / TOR polygons on a hurricane
                                     self.warnings.step(fields_cache, eng.t)
+                                    try:
+                                        self.outlook.step(eng.t)
+                                    except Exception as exc:           # a watch that cannot be written must not stop the run
+                                        self._report_failed("outlook", exc)
                         try:
                             self.lightning.step(self, eng.t)
                         except Exception as exc:           # nor must a lightning strike
@@ -2941,7 +2947,32 @@ class Simulation:
                         "vrot": max((p[5] or p[4]) for p in pts),
                         "cc": min((p[6] for p in pts if p[6] is not None), default=None),
                         "t0": pts[0][0], "t1": pts[-1][0]})
+            out[-1]["mph"], (out[-1]["inj"], out[-1]["dead"]) = self._mph(out[-1]), self._casualties(out[-1])
         return out
+
+    def _mph(self, tr: dict) -> int:
+        from .survey import wind_mph
+        return wind_mph(tr["ef"], tr["wind"])
+
+    def _casualties(self, tr: dict) -> tuple:
+        """(injuries, deaths) so far of a track (swath.casualties), worked out again only when the track has grown."""
+        c = self.__dict__.setdefault("_cas", {})
+        got = c.get(tr["id"])
+        if got and got[0] == len(tr["pts"]):
+            return got[1]
+        from . import swath as swm
+        from .warnings_auto import _inside
+        towns = getattr(self.env, "towns", None)
+        pts = tr["pts"]
+        if towns is None or not len(towns):
+            return 0, 0
+        pk = max(pts, key=lambda p: p[4])                          # warned: a tornado warning was out over its peak
+        warned = any(w["kind"] == "TOR" and w["t0"] <= pk[0] <= w["t1"] and _inside(w["poly"], pk[1], pk[2]) for w in self.warnings.items)
+        tw = [{"pop": float(p), "x": float(x), "y": float(y), "r": float(np.clip(0.35 + 0.45 * np.log10(max(p, 300.0) / 1000.0), 0.3, 2.5) * 1000.0)}
+              for x, y, p in towns]
+        res = swm.casualties(pts, tw, warned, int(tr["id"]) * 7919 + int(pts[0][0]))
+        c[tr["id"]] = (len(pts), res)
+        return res
 
     def _store_display(self, r, cut, data, start_ms, encoded=None):
         import cupy as cp
@@ -3328,6 +3359,7 @@ class Simulation:
             d["cyclones"] = [self._cyclone_json(c) for c in self.cyclones]
             d["warnings"] = self.warnings.to_json()
             d["tornado_reports"] = self.reports.to_json()
+            d.update(self.outlook.to_json())                           # watches and mesoscale discussions
             d["storm_reports"] = self.reports.storm_json()
             d["metars_version"] = self.metars.version
         return d
