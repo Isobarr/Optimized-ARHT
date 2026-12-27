@@ -393,13 +393,13 @@ const Warngen = (() => {
   function drawProducts(g, m, list) {
     g.save(); g.lineJoin = 'round';
     for (const p of list || []) {
-      if (!p.active) continue;
+      if (!p.active || !shown(p.kind === 'OUTLOOK' ? 'showOutlook' : 'showFFA')) continue;
       const col = p.kind === 'OUTLOOK' ? RISK_COL[p.risk] || '#ffe066' : '#2e8b57';
       const pts = p.poly.map(([x, y]) => m.toScreen(x, y));
       g.beginPath(); pts.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y))); g.closePath();
       g.globalAlpha = p.kind === 'OUTLOOK' ? 0.18 : 0.1; g.fillStyle = col; g.fill(); g.globalAlpha = 1;
       g.setLineDash(p.kind === 'FFA' ? [10, 4] : []); g.lineWidth = 2; g.strokeStyle = col; g.stroke(); g.setLineDash([]);
-      if (show.labels) {
+      if (shown('showProdLabels')) {
         const cx = pts.reduce((a, q) => a + q[0], 0) / pts.length, cy = pts.reduce((a, q) => a + q[1], 0) / pts.length;
         const t = p.kind === 'OUTLOOK' ? `${p.risk} RISK` : 'FLOOD WATCH';
         g.font = '700 11px Inter, Segoe UI, sans-serif'; const w = g.measureText(t).width + 12;
@@ -410,7 +410,7 @@ const Warngen = (() => {
   }
   const warningAt = (x, y) => {      // the most severe active warning under a click
     const order = { FFW: 0, SPS: 1, SVR: 2, TOR: 3 };
-    return ((S.run && S.run.warnings) || []).filter(w => w.active && inside(w.poly, x, y)).sort((a, b) => order[b.kind] - order[a.kind])[0] || null;
+    return ((S.run && S.run.warnings) || []).filter(w => w.active && shown('show' + w.kind) && inside(w.poly, x, y)).sort((a, b) => order[b.kind] - order[a.kind])[0] || null;
   };
 
   // ------------------------------------------------------------------ preview
@@ -547,7 +547,7 @@ const Warngen = (() => {
       ${row2('Last refresh', new Date().toLocaleTimeString())}
       <div class="wg-btns"><button data-wg="zoom" data-kind="${kind}" data-id="${id}">Zoom to polygon</button>
         <button data-wg="copydetail">Copy full text</button></div>
-      ${hist ? `<p class="wg-sub">${d.manual ? 'Versions' : 'Warnings it replaced'}</p><div class="wg-vers">${hist}</div>` : ''}
+      ${hist ? `<p class="wg-sub">${d.manual ? 'Versions' : 'Its versions and the warnings it replaced'}</p><div class="wg-vers">${hist}</div>` : ''}
       <pre class="wg-pre">${esc(d.text || '')}</pre></div>`);
     const el = $(where);
     el._detail = d;

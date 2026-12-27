@@ -199,8 +199,13 @@ spectrum width and dual-polarization products where the radar supports them. Sca
 geometry and timing follow the configured radar and volume coverage pattern.
 Generated warning polygons and tornado tracks derive from the simulated storms.
 
-**Cell markers** in the map bar hides or shows the storm-start crosses and their
-motion arrows. In the Radar tab, **Warning colors** sets the colour of special weather
+Around each radar the lowest tilts also show echo without storms (insects and leftover ground
+clutter): noisy radial dashes with a few stronger patches, in a new random pattern for every run
+and radar. *Clear air / insects* in the Radar tab sets how much (0 = none).
+
+**Settings** → **Overlays** has a switch for everything drawn on the map: each kind of warning, watches,
+mesoscale discussions, outlooks, tracks, reports, lightning, stations, radars, nests, fronts and the rest,
+plus how strongly watches are filled and outlined. It is remembered in the browser. In the Radar tab, **Warning colors** sets the colour of special weather
 statements, severe thunderstorm warnings, radar-indicated tornado warnings and
 observed/PDS/emergency tornado warnings. The map and the warnings placefile both use
 the choice, which is saved in `config/warning_colors.json`; **NWS colors** restores the defaults.
@@ -239,14 +244,25 @@ zones and offices come from the NWS's AWIPS county and CWA shapefiles
 
 Storm chasers report on the run's storms (map bar → **Reports**): each tornado's stage
 (forming, intensifying, mature, weakening, roping out, dissipated) and the chasers'
-descriptions with a photo from the 3-D view, hail sizes, wind gusts, wall clouds and
-funnel clouds. A spotter's report is what makes a tornado or severe thunderstorm
-warning *observed*; a tornado nobody has seen yet is warned as radar indicated. In GR2Analyst, add
+descriptions with a photo from the 3-D view, hail sizes, wall clouds and funnel clouds
+(wind gusts are reported too, but only drawn in GR2Analyst). A spotter's report makes a tornado or severe thunderstorm warning
+*observed*, and so does the radar for a tornado: a CC drop (debris signature) or very strong rotation (50 kt of Vrot, which
+always brings a CC drop) reads "Radar confirmed tornado". Any other tornado is warned as radar indicated. As an office does,
+a warning keeps its number and is updated by severe weather statements (upgrades at once, otherwise every 10-15 minutes),
+its polygon cut back behind the storm, and is cancelled once the storm weakens. In GR2Analyst, add
 `http://127.0.0.1:8830/poll/reports.txt`: every report as a local storm report, its icon
-where the event was (red tornado, green hail with its size, blue wind with its gust, grey
-wall cloud, orange rotating wall cloud, yellow funnel cloud) and on hover the event, its
+where the event was (GR2Analyst's storm-report tiles, from `data/icons`: a tornado, funnel cloud or wall
+cloud, hail with its size, wind with its gust) and on hover the event, its
 local time, miles and direction from the nearest town, the county, the reporter and their
 remark.
+
+The radar products also carry GR2Analyst's own storm icons (**Settings** → Overlays → **Hail icons**
+and **TVS icons** turn them off). Hail is a triangle
+on each storm's hail core, coloured by its maximum expected size with the whole inches in it.
+TVS follows GR2Analyst's GR-MDA: an arrow ring for a mesocyclone aloft, an inverted triangle for
+rotation at the lowest tilt, and an underlined one when the radar also shows a debris signature,
+green to magenta from weak to extreme. Click an icon for its numbers. GR2Analyst works out its
+own from the Level II feed, so these need no placefile.
 
 Add `http://127.0.0.1:8830/poll/lightning.txt` for the cloud-to-ground lightning of the
 last 60 model minutes, drawn with PlacefileNation's strike icons (0-20, 20-40 and 40-60
@@ -327,7 +343,10 @@ These come from upstream Atmos-WRF 1.0-1.2 and its chase-mode work (merged 2026-
 
 - **Tornado list and damage survey:** each run's tornadoes with EF rating and path length, written to
   `output/runs/<run-id>/survey/` as KML, CSV and a GR2Analyst placefile.
-- **Loop maker:** radar loops as video or GIF from a run's saved volumes.
+- **Loop maker:** MP4 (up to 4K at 60 fps) or GIF loops from a run's saved volumes, with up to four products side by
+  side or one after another. The camera stays on your map view, or follows a storm or tornado at that zoom. *Smooth*
+  motion makes up the frames between scans; *Scan by scan* shows only the real ones. The MP4 needs ffmpeg: the PC's
+  own, or the one Setup installs.
 - **Phones, tablets and other computers:** tick **Let phones and tablets sign in** on the Radar tab (under
   **Phone remote**), then open `http://<this PC's address>:8830/` on the device and enter a PIN. The **Control**
   PIN opens the whole viewer: every PC feature. The **Watch** PIN opens a view-only viewer (map, products, replay
@@ -336,7 +355,8 @@ These come from upstream Atmos-WRF 1.0-1.2 and its chase-mode work (merged 2026-
   link. Away from home, install Tailscale on the PC and the device and use the PC's Tailscale address (100.x.x.x).
   Sign-ins last a week; **New PINs** or unticking the switch signs every device out. This PC itself never asks for
   a PIN, and the switch off leaves other devices only the GR2Analyst polling feed.
-- **3-D view:** free and ground cameras, a cloud renderer, replay, Follow tornado, Export loop, nests at their
+- **3-D view:** opens on ray-marched volumetric clouds, with each tracked tornado the grid is too coarse to
+  resolve drawn as a fine volumetric funnel (**Tornado (est.)**, **Look at tornado**); free and ground cameras, replay, Follow tornado, Export loop, nests at their
   own resolution, and real land cover, roads and trees around the camera (fetched from ESA WorldCover and
   OpenStreetMap while running).
 - **1990s (legacy) WSR-88D radars** on the Radar tab, written as message type 1 Level II.

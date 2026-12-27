@@ -49,8 +49,9 @@ class DebrisFadeTests(unittest.TestCase):
             c = rd.Tornado(20000.0, 20000.0, s=s, ve=60.0, a=a, g=g, aw=0.0, found=not lost)
             f.clouds = [c]
             env = types.SimpleNamespace(z_h=z_h)
-            rd.add_debris(f, env, 1)
-            return float(10.0 * np.log10(float(f.zh[0].max()) / 1.0e3 + 1e-9))
+            rd.add_debris(f, env)
+            z = max([float((1.0e3 * (1.0 - d.a[0, ..., 1]) + cp.maximum(d.a[0, ..., 0], 1.0e3 * d.a[0, ..., 1])).max()) for d in f.debris], default=1.0e3)
+            return float(10.0 * np.log10(z / 1.0e3))
         strong = (rd.DEBRIS_STRONG - rd.DEBRIS_V0) / (rd.DEBRIS_V1 - rd.DEBRIS_V0)
         series = [peak(a, a, 1.0) for a in (0.9, 0.6, 0.45, 0.38, 0.34, 0.31, 0.27, 0.22, 0.17, 0.12)]
         print('ball above the rain (dB) as the tornado weakens:', [round(v, 1) for v in series])

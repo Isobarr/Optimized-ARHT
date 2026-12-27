@@ -19,6 +19,7 @@ fonttools==4.67.0
 gpuwm==2.9.2
 gpuwm-data==2.9.2
 idna==3.20
+imageio-ffmpeg==0.8.2
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 kiwisolver==1.5.1

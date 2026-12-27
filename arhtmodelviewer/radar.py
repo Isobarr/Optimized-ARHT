@@ -516,6 +516,7 @@ struct SweepArgs {
     float bw;                      // the radar's beamwidth (rad)
     float gx0, gy0, gdx;           // terrain raster around the radar (beam_block): first cell centre (world m), spacing
     int gn;                        // its cells a side (0: flat ground)
+    int ndeb;                      // tornadoes with debris (apply_debris); 0 for a DOW
     int hole;                      // draw the tornadoes' weak-echo holes (vortex_hole): DOWs only
     int nsl;                       // the antenna's vertical sidelobes sampled (antenna_sidelobes): elevation offsets
     float sloff[SL_MAX];           // (beamwidths) and their two-way weights for H, V and the H-V correlation, against
@@ -654,6 +655,36 @@ __device__ float vortex_hole(const float* vort, int nvort, float x, float y, flo
     return keep;
 }
 
+// The tornadoes' debris (DebrisGrid) at world (x, y), level k (tk toward k + 1), added to the rain's echo there: it takes
+// over the share cl of it, never dimmer than what it displaced.  Dg: each grid's corner and spacing (m); Dn: its nx,
+// ny, levels and where it starts in D (Z, share, Zv / Z and rho sqrt(Zh Zv) / Z per point)
+__device__ void apply_debris(const float* Dg, const long long* Dn, const float* D, int ndeb,
+                             float x, float y, int k, float tk, float* Z, float* Zv, float* rZ)
+{
+    for (int q = 0; q < ndeb; ++q) {
+        const float* G = Dg + 3 * q;
+        const long long* N = Dn + 4 * q;
+        int nx = (int)N[0], ny = (int)N[1], nk = (int)N[2];
+        float fi = (x - G[0]) / G[2] - 0.5f, fj = (y - G[1]) / G[2] - 0.5f;
+        if (k >= nk || !(fi >= 0.0f) || !(fj >= 0.0f) || !(fi < (float)nx) || !(fj < (float)ny)) continue;
+        int i = (int)fi, j = (int)fj;
+        if (i >= nx - 1 || j >= ny - 1) continue;
+        float ti = fi - i, tj = fj - j, d[4];
+        const float* A = D + N[3] + 4 * (((long long)k * ny + j) * nx + i);
+        const float* B = k + 1 < nk ? A + 4 * (long long)nx * ny : A;
+        for (int c = 0; c < 4; ++c) {
+            float a = lerp(lerp(A[c], A[c + 4], ti), lerp(A[4 * nx + c], A[4 * nx + c + 4], ti), tj);
+            float b = lerp(lerp(B[c], B[c + 4], ti), lerp(B[4 * nx + c], B[4 * nx + c + 4], ti), tj);
+            d[c] = lerp(a, b, tk);
+        }
+        float e = fmaxf(d[0], d[1] * *Z), keep = 1.0f - d[1];
+        if (e < 1.0e-4f) continue;
+        *Z = *Z * keep + e;
+        *Zv = *Zv * keep + e * d[2];
+        *rZ = *rZ * keep + e * d[3];
+    }
+}
+
 __device__ float tri(const float* f, int nx, int ny, int i, int j, int k, float fi, float fj, float fk, int nz)
 {
     long long s = (long long)nx * ny;
@@ -686,7 +717,7 @@ __device__ void sample_at(
     const SweepArgs& a, const float* zh_h, const float* lzh, const float* lzv, const float* lrz,
     const float* kdp, const float* vt, const float* uc, const float* vc, const float* wc,
     const float* tke, const float* ahi, const float* dh, const float* vort, const float* vtab, const float* hg,
-    unsigned int blocked, float R, float az, float wm, bool sl, float* o)
+    const float* Dg, const long long* Dn, const float* D, unsigned int blocked, float R, float az, float wm, bool sl, float* o)
 {
     GatePos gp = gate_pos(a, R, az);
     float s = gp.s, lat = gp.lat, dlon = gp.dlon, th = gp.th, x = gp.x, y = gp.y;
@@ -722,12 +753,16 @@ __device__ void sample_at(
         o[0] += wgt;                                   // this gate is inside a patch
         float lz = tri(lzh, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz);
         float Za = clear_air(a.ca_z0, a.ca_top, h, x, y);
-        if (lz < LZ_MIN && Za < 1.0e-4f) continue;    // below -40 dBZ and no clear air: no echo
+        if (lz < LZ_MIN && Za < 1.0e-4f && a.ndeb == 0) continue;    // below -40 dBZ and no clear air: no echo
         float Z = 0.0f, Zv = 0.0f, rZ = 0.0f;
         if (lz >= LZ_MIN) {
             Z = expf(lz);
             Zv = expf(tri(lzv, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz));
             rZ = expf(tri(lrz, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz));
+        }
+        if (a.ndeb > 0) {
+            apply_debris(Dg, Dn, D, a.ndeb, x, y, k, tk, &Z, &Zv, &rZ);
+            if (Z == 0.0f && Za < 1.0e-4f) continue;
         }
         float kd = tri(kdp, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz);
         float v_t = tri(vt, a.nx, a.ny, i, j, k, ti, tj, tk, a.nz);
@@ -783,6 +818,7 @@ extern "C" __global__ void sample_sweep(
     SweepArgs a, const float* zh_h, const float* lzh, const float* lzv, const float* lrz,
     const float* kdp, const float* vt, const float* uc, const float* vc, const float* wc,
     const float* tke, const float* ahi, const float* dh, const float* vort, const float* vtab,
+    const float* Dg, const long long* Dn, const float* D,      // the tornadoes' debris (apply_debris)
     const float* hg, const unsigned char* blk,   // over terrain: the patch's ground (m above the model's zero), beam_block's
     float* acc)   // per gate, NCH sums: [wsum_all, Zsum, Zvsum, rZsum, VZ, V2Z, kdp*w, tkeZ, air weight, air VR,
                   // hail attenuation*w, hail size*Z, the vertical sidelobes' Zh, Zv, rZ, VZ, V2Z]
@@ -808,6 +844,12 @@ extern "C" __global__ void sample_sweep(
         float ex = gc.x - V[0], ey = gc.y - V[1];
         if (ex * ex + ey * ey < (V[4] + span) * (V[4] + span)) scale = fminf(scale, fmaxf(V[3], 40.0f));
     }
+    for (int q = 0; q < a.ndeb; ++q) {                   // the debris' shape is a few hundred metres fine
+        const float* G = Dg + 3 * q;
+        const long long* N = Dn + 4 * q;
+        if (gc.x > G[0] - span && gc.x < G[0] + N[0] * G[2] + span && gc.y > G[1] - span && gc.y < G[1] + N[1] * G[2] + span)
+            scale = fminf(scale, 2.0f * G[2]);
+    }
     int nsub = (int)ceilf(span / (SUBAZ_SPACING * scale));
     nsub = nsub < 1 ? 1 : (nsub > SUBAZ_MAX ? SUBAZ_MAX : nsub);
     float wt = 0.0f;
@@ -818,7 +860,7 @@ extern "C" __global__ void sample_sweep(
     for (int m = 0; m < nsub; ++m) {
         float off = ((m + 0.5f) / nsub - 0.5f) * a.daz;
         float q = off / a.bw;
-        sample_at(a, zh_h, lzh, lzv, lrz, kdp, vt, uc, vc, wc, tke, ahi, dh, vort, vtab, hg, blocked,
+        sample_at(a, zh_h, lzh, lzv, lrz, kdp, vt, uc, vc, wc, tke, ahi, dh, vort, vtab, hg, Dg, Dn, D, blocked,
                   R, az + off, expf(-TWO_WAY * q * q) / wt, m == nsub / 2, o);
     }
 }
@@ -832,7 +874,7 @@ def _sweep_struct_dtype():
         ("pn", "f4"), ("pF", "f4"), ("prho0", "f4"), ("plon0", "f4"), ("pR", "f4"),
         ("x0", "f4"), ("y0", "f4"), ("dx", "f4"), ("nx", "i4"), ("ny", "i4"), ("nz", "i4"),
         ("ztop", "f4"), ("nvort", "i4"), ("nvk", "i4"), ("nvr", "i4"), ("ca_z0", "f4"), ("ca_top", "f4"), ("bw", "f4"),
-        ("gx0", "f4"), ("gy0", "f4"), ("gdx", "f4"), ("gn", "i4"), ("hole", "i4"),
+        ("gx0", "f4"), ("gy0", "f4"), ("gdx", "f4"), ("gn", "i4"), ("ndeb", "i4"), ("hole", "i4"),
         ("nsl", "i4"), ("sloff", "f4", (SL_MAX,)), ("slh", "f4", (SL_MAX,)), ("slv", "f4", (SL_MAX,)),
         ("slx", "f4", (SL_MAX,)),
     ], align=True)
@@ -1194,10 +1236,8 @@ class PatchRadarFields:
         self.tornadoes = None                    # (n, 7) float32: sub-grid tornadoes (add_debris)
         self.tornado_winds = None                # (n, levels, radii): the model's tangential wind about them
         self.clouds = []                         # the tornadoes whose winds and debris finish() adds
-        self.debris = False
-        self.clean_box = None                    # (box, clean log fields) where the debris changed them (finish)
+        self.debris = []                         # the tornadoes' debris (DebrisGrid), which sample_sweep adds to the echo
         self.lzh = self.lzv = self.lrz = None    # logs of zh, zv, rz (finish)
-        self._seed = (patch.id * 1000003 + int(getattr(env, "clock", 0.0))) & 0x7FFFFFFF
         # the circulations: tornadoes, and the low-level rotation a hook wraps around.  Storm-scale features (km
         # across) only on grids of FEATURE_MIN_DX and coarser: on a ~10 / ~1 m zoom level their windows ran to
         # thousands of cells (33 s of every refresh at 1.2 m), on a box smaller than the features; the coarser
@@ -1225,51 +1265,12 @@ class PatchRadarFields:
         import cupy as cp
         self.clouds = snap_debris(self, env, list(tornadoes))
         self.tornadoes = self.tornado_winds = None
-        # a DOW scanning (env.radar_clean): it is to see no debris balls, so the echo as it was before the debris
-        # is kept where the debris changed it (clean_box), for sample_cut to swap in for it
-        before = (self.zh.copy(), self.zv.copy(), self.rz.copy()) if getattr(env, "radar_clean", False) and self.clouds else None
-        self.debris = add_debris(self, env, self._seed)
+        add_debris(self, env)
         self.lzh = cp.log(cp.maximum(self.zh, Z_FLOOR))
         self.lzv = cp.log(cp.maximum(self.zv, Z_FLOOR))
         self.lrz = cp.log(cp.maximum(self.rz, Z_FLOOR))
-        self.clean_box = None
-        if before is not None and self.debris:
-            changed = (self.zh != before[0]) | (self.zv != before[1]) | (self.rz != before[2])
-            kk = cp.nonzero(changed.any(axis=(1, 2)))[0]
-            if kk.size:
-                col = changed.any(axis=0)
-                jj, ii = cp.nonzero(col.any(axis=1))[0], cp.nonzero(col.any(axis=0))[0]
-                box = (slice(0, int(kk.max()) + 1), slice(int(jj.min()), int(jj.max()) + 1),
-                       slice(int(ii.min()), int(ii.max()) + 1))
-                # as a difference in the log fields: what _crossfade adds to them later stays (log weights)
-                self.clean_box = (box, tuple(cp.log(cp.maximum(a[box], Z_FLOOR)) - lf[box] for a, lf in
-                                             zip(before, (self.lzh, self.lzv, self.lrz))))
-            del changed
-        del before
         self.zh = self.zv = self.rz = None          # sampling reads only their logs (and dbz) from here on
         self.vrot = None
-
-    def without_debris(self):
-        """Context: the log fields as they were before the debris balls (a DOW's sweep), put back after."""
-        import contextlib
-
-        @contextlib.contextmanager
-        def swap():
-            if self.clean_box is None:
-                yield
-                return
-            box, delta = self.clean_box
-            arrs = (self.lzh, self.lzv, self.lrz)
-            held = [a[box].copy() for a in arrs]
-            try:
-                for a, d in zip(arrs, delta):
-                    a[box] += d
-                yield
-            finally:
-                for a, h in zip(arrs, held):
-                    a[box] = h
-        return swap()
-
 
 def build_fields(patches, env, tracker=None, refine: bool = False, nests=(), holes=(),
                  slim_hook: float = 0.0, hook_style: str = "slim", hook_len: float = 0.0,
@@ -1336,6 +1337,13 @@ def _crossfade(f: "PatchRadarFields", over, own) -> None:
         a = _hole_weight(f, own)
         if a is not None:
             w = a if w is None else w * a
+    for d in f.debris:                               # its debris, on its own grid: the same shares
+        for h, sign in [(h, -1.0) for h in over] + ([(own, 1.0)] if own is not None else []):
+            a = _hole_weight(d, h)
+            if a is not None:
+                d.a[..., 0] *= (a if sign > 0.0 else 1.0 - a)[None]
+            elif sign > 0.0:
+                d.a[..., 0] = 0.0
     if w is None:
         return
     floor = math.log(Z_FLOOR)
@@ -1585,7 +1593,10 @@ def add_v_notch(f: "PatchRadarFields", env) -> None:
 DEBRIS_V0 = 35.0              # m/s at the lowest level: lofting starts (about EF1)
 DEBRIS_V1 = 80.0              # m/s: full strength (violent)
 DEBRIS_STRONG = 50.0          # m/s: only strong tornadoes (EF2+, ~110 mph) show a debris ball
-DEBRIS_MAX_R = 1200.0         # m: the ball's (and its CC drop's) radius, at most: 1.5 mi across
+DEBRIS_MAX_R = 1200.0         # m: the ball's (and its CC drop's) mean radius, at most: 1.5 mi across ...
+DEBRIS_REACH = 2200.0         # m: ... and the farthest a lobe of it gets
+DEBRIS_R = (330.0, 270.0)     # m: its plateau's mean radius, barely strong .. + this for a violent tornado
+DEBRIS_EDGE = (190.0, 110.0)  # m: ... and its edge's falloff (Gaussian) past that
 DEBRIS_ZETA_500M = 0.08       # 1/s at a 500 m grid, scaled with it: a resolved vortex's tight core
 DEBRIS_RHO = (0.15, 0.85)        # rho_hv of the debris alone: Mie-sized pieces .. small ones (observed TDSs 0.2-0.7,
                                  # Ryzhkov et al. 2005; Bodine et al. 2014); ~0.5 for light loads, ~0.2 the heaviest
@@ -1658,6 +1669,9 @@ EF_WIND = (29.0, 38.0, 49.0, 60.0, 74.0, 89.0)      # m/s: EF0 .. EF5 lower boun
 EF_VROT_KT = (20.0, 33.0, 42.0, 52.0, 63.0, 74.0)   # kt of 0.5 deg Vrot: EF0 .. EF5
 TDS_CC = 0.80                                       # CC this low in the tornado's echo: a debris signature
 TDS_STRONG_CC = 0.60
+STRONG_ROT = 25.7                                   # m/s (50 kt) of Vrot: very strong rotation.  A tornado under it always
+                                                    # shows a CC drop, and is radar confirmed without waiting for one
+RADAR_CONFIRM_FOR = 420.0                           # s: how long what a radar saw of a tornado counts (its slowest volume)
 
 
 def ef_estimate(wind: float | None, vrot: float | None, cc: float | None, resolved: bool = False) -> int:
@@ -1890,6 +1904,11 @@ DEBRIS_DOWN = 300.0           # s: ... a weakening one
 DEBRIS_VIS_LO = 0.45          # x DEBRIS_STRONG's strength: the ball is gone below this
 
 
+def strength(wind: float) -> float:
+    """A tornado's strength on the debris' scale: 0 at DEBRIS_V0, 1 at DEBRIS_V1 (m/s)."""
+    return (wind - DEBRIS_V0) / (DEBRIS_V1 - DEBRIS_V0)
+
+
 def debris_vis(m: float, strong: float) -> float:
     """0..1: how much of its build-up a tornado of strength ``m`` (0..1; ``strong``: DEBRIS_STRONG's) shows, a smooth step."""
     lo = DEBRIS_VIS_LO * strong
@@ -1931,12 +1950,24 @@ class Tornado:
     ej: float = 0.0               # 0..1: how much debris it has thrown out around itself (_debris_ejection)
     wm: float | None = None       # m/s: a resolved one's (find_vortex_tornadoes) peak ground-relative wind now
     lost: float = 0.0             # s since it was last found (TORNADO_REJOIN)
+    shape: int = 0                # its debris' own random shape (_debris_shape)
+    tds_t: float = -1.0e9         # when a radar last saw its debris signature (CC under TDS_CC) ...
+    rot_t: float = -1.0e9         # ... and very strong rotation (STRONG_ROT) at it (Simulation._sample_tornadoes)
+
+    def radar_confirmed(self, t: float) -> bool:
+        """A radar has it now, no spotter needed: a debris signature, or very strong rotation."""
+        return t - max(self.tds_t, self.rot_t) <= RADAR_CONFIRM_FOR
 
     @classmethod
     def grown(cls, d: dict) -> "Tornado":
         """A tornado found once, its debris and winds fully grown (fields built alone)."""
         return cls(d["x"], d["y"], s=d["s"], ve=d["ve"], a=d["s"], g=1.0, aw=1.0, seen=TORNADO_CONFIRM,
-                   vrot=d.get("vrot") or 0.0, wm=d.get("wmax"))
+                   vrot=d.get("vrot") or 0.0, wm=d.get("wmax"), shape=_shape_of(d, 0.0))
+
+
+def _shape_of(d: dict, t: float) -> int:
+    """A new tornado's own shape: from where and when it was first found."""
+    return zlib.crc32(f"{d['x']:.0f},{d['y']:.0f},{t:.0f}".encode()) & 0x3FFFFFFF
 
 
 class TornadoTracker:
@@ -1992,7 +2023,10 @@ class TornadoTracker:
                 if c.found and c.seen < TORNADO_CONFIRM and c.g <= 0.0:
                     continue                         # not yet confirmed: no winds, no debris
                 if c.found:
-                    c.a += (c.s - c.a) * (1.0 - math.exp(-dt / (DEBRIS_UP if c.s > c.a else DEBRIS_DOWN)))
+                    aim = c.s                        # very strong rotation always lofts enough for a CC drop
+                    if c.vrot >= STRONG_ROT or t - c.rot_t <= RADAR_CONFIRM_FOR:
+                        aim = max(aim, 1.05 * strength(DEBRIS_STRONG))
+                    c.a += (aim - c.a) * (1.0 - math.exp(-dt / (DEBRIS_UP if aim > c.a else DEBRIS_DOWN)))
                     c.g = min(1.0, c.g + dt / DEBRIS_BUILD)
                     if c.a >= EJECT_MIN:            # a strong tornado keeps throwing debris out
                         c.ej = min(1.0, c.ej + dt / EJECT_BUILD * min(1.0, c.a / 0.6))
@@ -2006,7 +2040,7 @@ class TornadoTracker:
         for di, d in enumerate(found):
             if di not in used_d:
                 self.items.append(Tornado(d["x"], d["y"], s=d["s"], ve=d["ve"], a=d["s"], vrot=d.get("vrot") or 0.0,
-                                          id=self._next, wm=d.get("wmax")))
+                                          id=self._next, wm=d.get("wmax"), shape=_shape_of(d, t)))
                 self._next += 1
         self.items = [c for c in self.items if c.found or c.g > 0.0 or c.aw > 0.01 or c.ej > 0.01]
         # what the radar sees: confirmed tornadoes, and the debris and winds of lost ones dying away
@@ -2825,12 +2859,76 @@ def sharpen_echo(f: "PatchRadarFields") -> None:
     _rescale(f, f.nz, cp.where(keep, 10.0 ** (0.1 * D2), 0.0).astype(cp.float32))
 
 
-def add_debris(f: "PatchRadarFields", env, seed: int) -> bool:
-    """The tornadoes' sub-grid winds (TVS couplets: f.tornadoes for sample_sweep) and their debris in
-    Zh, Zv and rho_hv (in place), from f.clouds (TornadoTracker's tornadoes, or this patch's found
-    ones fully grown).  True when there is debris."""
-    import cupy as cp
+DEBRIS_DX = 125.0               # m: the debris' own grid (half a gate), whatever the model's
 
+
+@dataclass
+class DebrisGrid:
+    """One tornado's debris on its own fine grid (DEBRIS_DX), on the model's levels from the ground up: ``a`` is
+    (levels, ny, nx, 4): its linear Z, the share of the rain's echo it takes over, and its Zv and rho_hv sqrt(Zh Zv)
+    per unit of Z.  sample_sweep adds it to the echo at each gate (apply_debris); x0, y0: its corner (world m)."""
+    x0: float
+    y0: float
+    nx: int
+    ny: int
+    a: object
+    dx: float = DEBRIS_DX
+
+
+def _noise(u, v, seed: int):
+    """Smooth random 0..1 at (u, v) (cupy arrays), its features about 1 across, repeating every 64."""
+    import cupy as cp
+    lat = cp.asarray(np.random.RandomState(seed & 0x7FFFFFFF).random_sample((64, 64)), cp.float32)
+    iu, iv = cp.floor(u), cp.floor(v)
+    fu, fv = u - iu, v - iv
+    fu, fv = fu * fu * (3.0 - 2.0 * fu), fv * fv * (3.0 - 2.0 * fv)
+    i, j = iu.astype(cp.int32) % 64, iv.astype(cp.int32) % 64
+    i1, j1 = (i + 1) % 64, (j + 1) % 64
+    return ((lat[j, i] * (1.0 - fu) + lat[j, i1] * fu) * (1.0 - fv)
+            + (lat[j1, i] * (1.0 - fu) + lat[j1, i1] * fu) * fv)
+
+
+# The debris' shape (the user, 2026-12-27: "it's pretty much a square placed instead of a randomized shapes real CC
+# drops have").  The ball was painted on the model's grid: 1-4 cells of 500-1000 m, a square block at the gates.  It is
+# now on its own grid, and a tornado's own shape: stretched along an axis, a few lobes, its outline bent and frayed by
+# noise, denser and thinner patches inside.  The shape is the tornado's (Tornado.shape), so it stays recognisable from
+# scan to scan while it turns with the circulation and its details change over DEBRIS_CHANGE.
+DEBRIS_CHANGE = 240.0           # s
+DEBRIS_TURN = (900.0, 2400.0)   # s for the shape to turn once
+DEBRIS_LOBES = (0.28, 0.26, 0.20, 0.14)   # the most the outline's 2-, 3-, 4- and 5-fold lobes add to its radius
+
+
+def _debris_shape(c, ex, ey, t: float, cyc: float, size: float):
+    """(warped distance from tornado ``c``, its patchiness 0..1) at offsets ex, ey (m): a circle of radius R in the
+    warped distance is the ball's irregular outline.  ``size``: the ball's radius (m), which its details scale with."""
+    import cupy as cp
+    rs = np.random.RandomState(c.shape & 0x7FFFFFFF)
+    turn = cyc * 2.0 * math.pi * t / rs.uniform(*DEBRIS_TURN)
+    ca, sa = math.cos(turn), math.sin(turn)
+    x, y = ex * ca + ey * sa, -ex * sa + ey * ca                    # turning with the circulation (cyclonic)
+    k, w = int(t // DEBRIS_CHANGE), (t % DEBRIS_CHANGE) / DEBRIS_CHANGE
+    w = w * w * (3.0 - 2.0 * w)
+
+    def noise(scale, n):
+        a, b = (_noise(x / scale + 32.0, y / scale + 32.0, c.shape * 31 + 977 * n + 7919 * q) for q in (k, k + 1))
+        return a * (1.0 - w) + b * w
+
+    big, fine = 0.9 * size, max(0.4 * size, 2.0 * DEBRIS_DX)
+    x = x + 1.5 * size * (noise(big, 1) - 0.5) + 1.1 * size * (noise(fine, 2) - 0.5)
+    y = y + 1.5 * size * (noise(big, 3) - 0.5) + 1.1 * size * (noise(fine, 4) - 0.5)
+    long = rs.uniform(1.05, 1.5)
+    x, y = x / long, y * long                                        # stretched along an axis
+    th = cp.arctan2(y, x)
+    lobes = 1.0
+    for m, most in enumerate(DEBRIS_LOBES, 2):
+        lobes = lobes + most * rs.uniform(0.35, 1.0) * cp.cos(m * th + rs.uniform(0.0, 2.0 * math.pi))
+    return cp.hypot(x, y) / lobes, noise(1.6 * fine, 5)
+
+
+def add_debris(f: "PatchRadarFields", env) -> bool:
+    """The tornadoes' sub-grid winds (TVS couplets: f.tornadoes for sample_sweep) and their debris (f.debris, one
+    DebrisGrid each), from f.clouds (TornadoTracker's tornadoes, or this patch's found ones fully grown).  True when
+    there is debris."""
     dx = f.dx
     x1, y1 = f.x0 + f.nx * dx, f.y0 + f.ny * dx
     inside = lambda c, m=0.0: f.x0 - m <= c.x <= x1 + m and f.y0 - m <= c.y <= y1 + m     # noqa: E731
@@ -2840,49 +2938,91 @@ def add_debris(f: "PatchRadarFields", env, seed: int) -> bool:
             [c for c in f.clouds if c.ve is not None and c.aw > 0.02 and inside(c)])
     if tors:
         f.tornadoes, f.tornado_winds = tornado_winds(f, tors, env.z_h)
-    strong = (DEBRIS_STRONG - DEBRIS_V0) / (DEBRIS_V1 - DEBRIS_V0)
-    ejected = _debris_ejection(f, env, [c for c in f.clouds if c.ej > 0.02 and inside(c, EJECT_LEN[1] + 5000.0)], seed)
-    # a ball eases out as its tornado weakens (debris_vis), where it was dropped at a strength threshold
-    vis = {id(c): debris_vis(max(c.s, c.a), strong) for c in f.clouds}
-    deb = [c for c in f.clouds if c.g > 0.0 and c.a > 0.004 and vis[id(c)] > 0.003 and inside(c, 4000.0)]
-    if not deb:
-        return ejected
-    # the debris ball: on the tornado (its couplet, the hook's tip), strongest there and fading outward,
-    # small and sized by the tornado -- under 1 km across for an EF2, ~1.6 km (1 mi) for a violent one, and
-    # nothing past DEBRIS_MAX_R (1.5 mi across), where its Gaussian tail used to carry the CC drop out to
-    # ~4 km -- from half that size as it builds up (g)
-    X = f.x0 + (cp.arange(f.nx, dtype=cp.float32) + 0.5) * dx
-    Y = f.y0 + (cp.arange(f.ny, dtype=cp.float32) + 0.5) * dx
-    s = cp.zeros((f.ny, f.nx), cp.float32)
-    g = cp.zeros((f.ny, f.nx), cp.float32)
-    fp = cp.zeros((f.ny, f.nx), cp.float32)          # the ball's footprint, 1 on its plateau
-    clear = cp.zeros((f.ny, f.nx), cp.float32)       # the share of the rain echo its debris takes over
-    top = cp.zeros((f.ny, f.nx), cp.float32)         # ... up to the tornado's full-strength top
-    for c in deb:
-        ge = c.g * vis[id(c)]                           # its build-up, eased out with its tornado's strength
-        k = 0.5 + 0.5 * ge
-        rp, sg = (200.0 + 250.0 * c.a) * k, math.hypot((100.0 + 130.0 * c.a) * k, 0.35 * dx)
-        r = cp.sqrt((X[None, :] - c.x) ** 2 + (Y[:, None] - c.y) ** 2)
-        fc = cp.exp(-cp.maximum(r - rp, 0.0) ** 2 / (2.0 * sg * sg))
-        fc = fc * cp.clip((DEBRIS_MAX_R - r) / 300.0, 0.0, 1.0)
-        sc = c.a * fc
-        g = cp.where(sc > s, cp.float32(ge), g)
-        s = cp.maximum(s, sc)
-        fp = cp.maximum(fp, fc)
-        cc = (DEBRIS_CLEAR[0] + DEBRIS_CLEAR[1] * min(c.a / DEBRIS_CLEAR[2], 1.0)) * min(max(ge, 0.0), 1.0) * fc
-        top = cp.where(cc > clear, cp.float32(1000.0 + 2000.0 * c.a), top)
-        clear = cp.maximum(clear, cc)
-    lofted = s > 0.004
-    if not bool(lofted.any()):
-        return False
-    # what is under it, only where there is debris: the land cover, and the towns on top
-    jj, ii = cp.nonzero(lofted)
-    j0, j1, i0, i1 = int(jj.min()), int(jj.max()) + 1, int(ii.min()), int(ii.max()) + 1
-    X, Y = np.meshgrid(f.x0 + (np.arange(i0, i1) + 0.5) * dx, f.y0 + (np.arange(j0, j1) + 0.5) * dx)
-    box = np.full(X.shape, 0.5, np.float32)
+    f.debris = []
+    for c in f.clouds:
+        # a ball eases out as its tornado weakens (debris_vis), where it was dropped at a strength threshold
+        vis = debris_vis(max(c.s, c.a), strength(DEBRIS_STRONG))
+        ball = c.g > 0.0 and c.a > 0.004 and vis > 0.003 and inside(c, 4000.0)
+        thrown = c.ej > 0.02 and inside(c, EJECT_LEN[1] + 5000.0)
+        if ball or thrown:
+            d = _debris_grid(f, env, c, c.g * vis if ball else 0.0, thrown)
+            if d is not None:
+                f.debris.append(d)
+    return bool(f.debris)
+
+
+def _debris_grid(f: "PatchRadarFields", env, c, ge: float, thrown: bool) -> "DebrisGrid | None":
+    """Tornado ``c``'s debris: the ball on it, built up to ``ge`` (0..1; 0: none), and what it has thrown out."""
+    import cupy as cp
+    z_h = np.asarray(env.z_h, np.float64)
+    t = float(getattr(env, "clock", 0.0))
+    lean = _debris_tilt(f, c)                                        # (east, north, m at most) or None
+    # the box it all fits in, on this patch
+    pts = []
+    if ge > 0.0:
+        far = lean[2] if lean else 0.0
+        for ox, oy in ((0.0, 0.0), (lean[0] * far, lean[1] * far) if lean else (0.0, 0.0)):
+            pts += [(c.x + ox - DEBRIS_REACH, c.y + oy - DEBRIS_REACH), (c.x + ox + DEBRIS_REACH, c.y + oy + DEBRIS_REACH)]
+    flow = _debris_flow(f, c, z_h) if thrown else None
+    if thrown:
+        L = EJECT_LEN[0] + (EJECT_LEN[1] - EJECT_LEN[0]) * min(c.ej, 1.0)
+        wide = 2.2 * (900.0 + 0.45 * L)
+        for a, b in ((-1500.0, -2500.0), (-1500.0, 2500.0), (L, -wide), (L, wide)):
+            pts.append((c.x + a * flow[0] - b * flow[1], c.y + a * flow[1] + b * flow[0]))
+    P = np.array(pts)
+    lo = np.maximum(P.min(axis=0), (f.x0, f.y0))
+    hi = np.minimum(P.max(axis=0), (f.x0 + f.nx * f.dx, f.y0 + f.ny * f.dx))
+    nx, ny = (int(math.ceil(v / DEBRIS_DX)) + 1 for v in hi - lo)
+    if min(hi - lo) <= 0.0:
+        return None
+    x0, y0 = float(lo[0]), float(lo[1])
+    X = x0 + (cp.arange(nx, dtype=cp.float32) + 0.5) * DEBRIS_DX
+    Y = y0 + (cp.arange(ny, dtype=cp.float32) + 0.5) * DEBRIS_DX
+    ex, ey = cp.broadcast_to(X[None, :] - c.x, (ny, nx)), cp.broadcast_to(Y[:, None] - c.y, (ny, nx))
+    ground, dry = _debris_ground(env, x0, y0, nx, ny)
+    rs = cp.random.RandomState((c.shape ^ int(t) * 7919) & 0x7FFFFFFF)
+    parts = []
+    if ge > 0.0:
+        parts.append(_debris_ball(f, c, ge, t, ex, ey, ground, dry, z_h, lean, rs))
+    if thrown:
+        parts.append(_debris_thrown(c, t, float(getattr(f, "cyc", 1.0)), flow, ex, ey, dry, z_h, rs))
+    parts = [p for p in parts if p is not None]
+    if not parts:
+        return None
+    kt = max(p[0].shape[0] for p in parts)
+    a = cp.zeros((kt, ny, nx, 4), cp.float32)
+    keep, weight = cp.ones((kt, ny, nx), cp.float32), cp.full((kt, ny, nx), 1.0e-6, cp.float32)
+    a[..., 2:] = 1.0e-6
+    for z, share, izdr, rho in parts:
+        n = z.shape[0]
+        w = z + share * 1.0e5                                        # what each part puts in the beam
+        a[:n, ..., 0] += z
+        keep[:n] *= 1.0 - share
+        a[:n, ..., 2] += w * izdr
+        a[:n, ..., 3] += w * rho * cp.sqrt(izdr)
+        weight[:n] += w
+    a[..., 1] = 1.0 - keep
+    a[..., 2:] /= weight[..., None]
+    return DebrisGrid(x0, y0, nx, ny, a)
+
+
+def _debris_ground(env, x0: float, y0: float, nx: int, ny: int) -> tuple:
+    """(what there is to loft, 0..1.6; 0 over open water and 1 elsewhere) on a debris grid: the land cover, and the
+    towns on top.  The land cover's ~1 km squares are smoothed, or they would show in the echo."""
+    import cupy as cp
+    from cupyx.scipy import ndimage
+    X, Y = np.meshgrid(x0 + (np.arange(nx) + 0.5) * DEBRIS_DX, y0 + (np.arange(ny) + 0.5) * DEBRIS_DX)
+    box, dry = np.full(X.shape, 0.5, np.float32), None
     lc, latlon = getattr(env, "landcover", None), getattr(env, "latlon", None)
     if lc is not None and latlon is not None:
-        box = lc.debris_load(*latlon(X, Y)).astype(np.float32)
+        at = latlon(X, Y)
+        box = lc.debris_load(*at).astype(np.float32)
+        wet = lc.category(*at) == WATER
+        if wet.any():
+            dry = cp.asarray(~wet, cp.float32)
+            dry = ndimage.gaussian_filter(ndimage.minimum_filter(dry, size=5), 250.0 / DEBRIS_DX, mode="nearest")
+            dry = dry * cp.asarray(~wet, cp.float32)
+        box = cp.asnumpy(ndimage.gaussian_filter(cp.asarray(box), 400.0 / DEBRIS_DX, mode="nearest"))
     towns = getattr(env, "towns", None)
     if towns is not None and len(towns):
         near = towns[(towns[:, 0] > X.min() - 2e4) & (towns[:, 0] < X.max() + 2e4)
@@ -2890,52 +3030,49 @@ def add_debris(f: "PatchRadarFields", env, seed: int) -> bool:
         for tx, ty, pop in near:
             rad = max(400.0, 800.0 * (float(pop) / 1000.0) ** 0.4)       # town radius: 1 k -> 0.8 km, 100 k -> 5 km
             dens = min(1.0, math.log10(max(float(pop), 10.0)) / 5.0)
-            box += dens * np.exp(-((X - tx) ** 2 + (Y - ty) ** 2) / (rad * rad))
-    dry = _dry(f, env, lofted)
-    avail = cp.zeros(s.shape, cp.float32)
-    avail[j0:j1, i0:i1] = cp.asarray(np.minimum(box, 1.6))
+            box = box + dens * np.exp(-((X - tx) ** 2 + (Y - ty) ** 2) / (rad * rad))
+    return cp.asarray(np.minimum(box, 1.6), cp.float32), dry if dry is not None else cp.ones((ny, nx), cp.float32)
+
+
+def _debris_ball(f, c, ge: float, t: float, ex, ey, avail, dry, z_h, lean, rs) -> tuple:
+    """The debris ball: on the tornado (its couplet, the hook's tip), strongest there and fading outward, sized by
+    the tornado -- ~1.5 km across for an EF2, ~2 km for a violent one, its lobes no farther than DEBRIS_REACH -- from half that
+    size as it builds up (ge).  (Z, share of the rain's echo, 1 / ZDR, rho_hv), each (levels, ny, nx)."""
+    import cupy as cp
+    k = 0.5 + 0.5 * ge
+    rp, sg = (DEBRIS_R[0] + DEBRIS_R[1] * c.a) * k, (DEBRIS_EDGE[0] + DEBRIS_EDGE[1] * c.a) * k
+    rw, patchy = _debris_shape(c, ex, ey, t, float(getattr(f, "cyc", 1.0)), rp + sg)
+    fp = cp.exp(-cp.maximum(rw - rp, 0.0) ** 2 / (2.0 * sg * sg))      # its footprint, 1 on its plateau
+    fp = fp * cp.clip((DEBRIS_MAX_R - rw) / 300.0, 0.0, 1.0) * cp.clip((DEBRIS_REACH - cp.hypot(ex, ey)) / 400.0, 0.0, 1.0)
+    s = c.a * fp * (0.6 + 0.8 * patchy)
+    # the share of the rain echo its debris takes over, up to the tornado's full-strength top
+    share = ((DEBRIS_CLEAR[0] + DEBRIS_CLEAR[1] * min(c.a / DEBRIS_CLEAR[2], 1.0)) * min(max(ge, 0.0), 1.0)
+             * fp * (0.6 + 0.4 * patchy) * dry)
+    top = 1000.0 + 2000.0 * c.a
     # in proportion to the tornado, the ground scaling it by about +-40% (forest 1, crops 0.8, water
     # 0.6, a town up to 1.3): ~45 dBZ for an EF0-1, 50-55 dBZ and CC 0.6-0.8 for an EF2-3, 65-70 dBZ and
     # CC ~0.35 for a violent one over forest or town (Bodine et al. 2013) -- a few dB over the hook's
     # brightened tip (connect_hooks) from EF1 up, so the ball shows in it
     load = cp.minimum((0.15 + 0.85 * s) * (0.55 + 0.45 * avail / 0.95), 1.0)
-    # the echo fading to nothing at the ball's edge (it used to start at 35 dBZ there; by the footprint,
-    # not the strength, which took 7 dB off a weak tornado's whole ball), and building up evenly in dB
-    # from DEBRIS_DB below full (from nothing in the first 10% of it)
+    # the echo fading to nothing at the ball's edge (by the footprint, not the strength, which took 7 dB off a weak
+    # tornado's whole ball), and building up evenly in dB from DEBRIS_DB below full (debris_built)
     grow = cp.clip(fp / 0.25, 0.0, 1.0)
-    built = 10.0 ** (-0.1 * DEBRIS_DB * (1.0 - g)) * cp.minimum(g / 0.1, 1.0)         # = debris_built(g) per cell
-    z0 = cp.where(lofted, built * grow * grow * (3.0 - 2.0 * grow) * 10.0 ** (0.1 * (46.0 + 26.0 * load)), 0.0) * dry
-    clear = clear * dry                                               # over water: no debris, the rain stays
+    z0 = debris_built(ge) * grow * grow * (3.0 - 2.0 * grow) * 10.0 ** (0.1 * (45.0 + 23.0 * load)) * dry
     # lofted higher by stronger winds, over time: ~2 km for an EF1-2, ~4 km for an EF3, ~7 km for a violent
     # tornado (observed TDS tops: 2-3 km for weak tornadoes, 6-9 km for EF4-5; Van Den Broeke & Jauernic 2014)
-    depth = 500.0 + DEBRIS_DEPTH * s ** 1.4 * g
-    zh_lev = cp.asarray(f.z_h, dtype=cp.float32)
-    kt = int(min(int(cp.searchsorted(zh_lev, float(3.0 * depth.max()))) + 1, f.nz))
+    depth = 500.0 + DEBRIS_DEPTH * cp.minimum(s, 1.0) ** 1.4 * ge
     # the tornado's core: rain flung out, debris in its place (DEBRIS_CLEAR), up to its full-strength top
-    # and tapering out by twice that.  The debris echo there is at least the rain it displaced, so the
+    # and tapering out by twice that.  The debris echo there is at least the rain it displaced (apply_debris), so the
     # ball is never a hole in the hook's tip; where the debris outshines the rain (strong tornadoes) the
     # ball stands out above the tip and its CC drops to the debris' own
-    kt = max(kt, int(min(int(cp.searchsorted(zh_lev, float(2.0 * top.max()))) + 1, f.nz)))
-    kt = max(1, min(kt, int(cp.searchsorted(zh_lev, DEBRIS_TOP)) + 1))
-    zk = zh_lev[:kt, None, None]
+    reach = max(3.0 * float(depth.max()), 2.0 * top)
+    kt = max(1, min(int(np.searchsorted(z_h, min(reach, DEBRIS_TOP))) + 1, len(z_h)))
+    zk = cp.asarray(z_h[:kt], cp.float32)[:, None, None]
     up = cp.clip(zk / DEBRIS_TOP, 0.0, 1.0)                           # 0 at the ground, 1 at 45 kft
     top_fade = cp.clip((DEBRIS_TOP - zk) / 1500.0, 0.0, 1.0)
     zd = z0[None] * cp.exp(-zk / depth[None]) * top_fade
     # the rain the debris displaces: less of it higher up, where the lofted debris thins out
-    cl = clear[None] * cp.clip(2.0 - zk / cp.maximum(top[None], 1.0), 0.0, 1.0) * (1.0 - 0.6 * up) * top_fade
-    # the column leans into the storm's updraft as it rises, as real debris columns do (DEBRIS_TILT)
-    tilt = _debris_tilt(f, deb, cp.asnumpy(zh_lev[:kt]))
-    if tilt is not None:
-        zd, cl = _shift_levels(zd, tilt), _shift_levels(cl, tilt)
-    if bool((cl > 0.01).any()):
-        taken = cl * f.zh[:kt]
-        keep = 1.0 - cl
-        f.zh[:kt] *= keep                                              # the rain's ZDR and CC stay its own
-        f.zv[:kt] *= keep
-        f.rz[:kt] *= keep
-        zd = cp.maximum(zd, taken)
-        del taken, keep
-    rs = cp.random.RandomState(seed)
+    cl = share[None] * cp.clip(2.0 - zk / top, 0.0, 1.0) * (1.0 - 0.6 * up) * top_fade
     # the debris' own polarimetry from its size (DEBRIS_SIZE): big, irregular, tumbling pieces scatter as Mie
     # particles, so the bigger they are against the wavelength the less their H and V echoes correlate and the more
     # their ZDR scatters about a little below 0; the heaviest loads loft the biggest pieces, which stay low while
@@ -2944,17 +3081,16 @@ def add_debris(f: "PatchRadarFields", env, seed: int) -> bool:
     size = DEBRIS_SIZE_TOP + (big - DEBRIS_SIZE_TOP) * cp.exp(-zk / DEBRIS_SIZE_H)
     mie = 1.0 - cp.exp(-math.pi * size / LAMBDA_S / DEBRIS_MIE_X)
     zdr_db = -0.3 * mie + (0.6 + 1.6 * mie) * cp.clip(rs.standard_normal(zd.shape, dtype=cp.float32), -2.5, 2.5)
-    zdr = 10.0 ** (0.1 * zdr_db)
     rho = cp.clip(DEBRIS_RHO[1] - (DEBRIS_RHO[1] - DEBRIS_RHO[0]) * mie
                   + 0.05 * rs.standard_normal(zd.shape, dtype=cp.float32), 0.12, 0.95)
     # sparser debris aloft: the CC drop gets shallower with height, nearly gone by 45 kft
     rho = rho + (DEBRIS_RHO_TOP - rho) * up ** 1.2
-    if tilt is not None:
-        rho = _shift_levels(rho, tilt, fill=0.9)
-    f.zh[:kt] += zd
-    f.zv[:kt] += zd / zdr
-    f.rz[:kt] += rho * zd / cp.sqrt(zdr)
-    return True
+    # the column leans into the storm's updraft as it rises, as real debris columns do (DEBRIS_TILT)
+    if lean is not None:
+        off = [min(lean[2], DEBRIS_TILT * max(float(z) - DEBRIS_TILT_BASE, 0.0)) / DEBRIS_DX for z in z_h[:kt]]
+        tilt = [(lean[1] * q, lean[0] * q) for q in off]
+        zd, cl, rho = _shift_levels(zd, tilt), _shift_levels(cl, tilt), _shift_levels(rho, tilt, fill=0.9)
+    return zd, cl, 10.0 ** (-0.1 * zdr_db), rho
 
 
 # A debris column is not upright: the tornado's parent updraft lifts and carries the debris, so the TDS
@@ -3030,26 +3166,21 @@ def snap_debris(f: "PatchRadarFields", env, tors: list) -> list:
     return out
 
 
-def _debris_tilt(f: "PatchRadarFields", deb: list, z_h) -> list | None:
-    """Per level (cells y, x) the column's offset toward the updraft (none up to DEBRIS_TILT_BASE), or None."""
+def _debris_tilt(f: "PatchRadarFields", c) -> tuple | None:
+    """Which way tornado ``c``'s debris leans, toward the updraft: (east, north, the most it moves, m), or None."""
     import cupy as cp
-    c = max(deb, key=lambda q: q.a)
     dx = f.dx
     k3 = min(int(np.searchsorted(cp.asnumpy(cp.asarray(f.z_h)), 3000.0)), f.nz - 1)
     i, j = int((c.x - f.x0) / dx), int((c.y - f.y0) / dx)
     n = int(DEBRIS_TILT_REACH / dx)
     j0, i0 = max(j - n, 0), max(i - n, 0)
-    w = f.wc[k3][j0:j + n + 1, i0:i + n + 1]
+    w = f.wc[k3][j0:max(j + n + 1, 0), i0:max(i + n + 1, 0)]
     if w.size == 0 or float(w.max()) < DEBRIS_TILT_W:
         return None
     jj, ii = np.unravel_index(int(cp.argmax(w)), w.shape)
     ux, uy = f.x0 + (i0 + ii + 0.5) * dx, f.y0 + (j0 + jj + 0.5) * dx
     d = math.hypot(ux - c.x, uy - c.y)
-    if d < dx:
-        return None
-    ex, ey = (ux - c.x) / d, (uy - c.y) / d
-    lean = [min(d, DEBRIS_TILT * max(float(z) - DEBRIS_TILT_BASE, 0.0)) for z in z_h]
-    return [(ey * q / dx, ex * q / dx) for q in lean]
+    return None if d < dx else ((ux - c.x) / d, (uy - c.y) / d, d)
 
 
 def _shift_levels(a, tilt: list, fill: float = 0.0):
@@ -3079,81 +3210,52 @@ EJECT_TOP = (1200.0, 3000.0)  # m: how high it is spread, weakest .. strongest
 WATER = 17                    # land-cover category of open water: no debris lofted from it, none shown over it
 
 
-def _dry(f: "PatchRadarFields", env, mask):
-    """0 over open water, 1 elsewhere (cupy, the patch's shape), looked up only inside ``mask``'s bounding box
-    (1 where there is no land cover)."""
-    import cupy as cp
-    from cupyx.scipy import ndimage
-    lc, latlon = getattr(env, "landcover", None), getattr(env, "latlon", None)
-    dry = cp.ones((f.ny, f.nx), cp.float32)
-    if lc is None or latlon is None or not bool(mask.any()):
-        return dry
-    jj, ii = cp.nonzero(mask)
-    j0, j1, i0, i1 = int(jj.min()), int(jj.max()) + 1, int(ii.min()), int(ii.max()) + 1
-    X, Y = np.meshgrid(f.x0 + (np.arange(i0, i1) + 0.5) * f.dx, f.y0 + (np.arange(j0, j1) + 0.5) * f.dx)
-    wet = (lc.category(*latlon(X, Y)) == WATER).astype(np.float32)
-    dry[j0:j1, i0:i1] = 1.0 - cp.asarray(wet)
-    return ndimage.minimum_filter(dry, size=3)        # a gate or two off the shore too
+def _debris_flow(f: "PatchRadarFields", c, z_h) -> tuple:
+    """(east, north, m/s) of the air the thrown-out debris rides: the model's own ~1.5 km wind round tornado ``c``,
+    relative to the tornado; straight behind it where there is next to none."""
+    k15 = min(int(np.searchsorted(z_h, 1500.0)), f.nz - 1)
+    n = max(1, int(round(8000.0 / f.dx)))
+    i, j = (min(max(int(v), 0), m - 1) for v, m in (((c.x - f.x0) / f.dx, f.nx), ((c.y - f.y0) / f.dx, f.ny)))
+    box = (slice(max(j - n, 0), j + n + 1), slice(max(i - n, 0), i + n + 1))
+    u, v = float(f.uc[k15][box].mean()) - c.vx, float(f.vc[k15][box].mean()) - c.vy
+    sp = math.hypot(u, v)
+    if sp > 1.0:
+        return u / sp, v / sp, sp
+    sp = max(math.hypot(c.vx, c.vy), 1.0e-3)
+    return (-c.vx / sp, -c.vy / sp, sp) if sp > 1.0e-2 else (-1.0, 0.0, 0.0)
 
 
-def _debris_ejection(f: "PatchRadarFields", env, tors: list, seed: int) -> bool:
-    """The debris thrown out by strong, long-lived tornadoes (``tors``: c.ej > 0), added to Zh, Zv, rho_hv."""
+def _debris_thrown(c, t: float, cyc: float, flow: tuple, ex, ey, dry, z_h, rs) -> tuple:
+    """The debris a strong, long-lived tornado has thrown out (c.ej > 0), as _debris_ball gives its own."""
     import cupy as cp
-    from cupyx.scipy import ndimage
-    if not tors:
-        return False
-    zh_host = np.asarray(env.z_h)
-    dx = f.dx
-    k15 = min(int(np.searchsorted(zh_host, 1500.0)), f.nz - 1)
-    X = f.x0 + (cp.arange(f.nx, dtype=cp.float32) + 0.5) * dx
-    Y = f.y0 + (cp.arange(f.ny, dtype=cp.float32) + 0.5) * dx
-    kt = min(int(np.searchsorted(zh_host, EJECT_TOP[1] * 1.5)) + 1, f.nz)
-    zlev = cp.asarray(zh_host[:kt], dtype=cp.float32)[:, None, None]
-    rs = cp.random.RandomState(seed ^ 0x5EED)
-    add = cp.zeros((kt, f.ny, f.nx), cp.float32)
-    n = max(1, int(round(8000.0 / dx)))
-    for c in tors:
-        i, j = int((c.x - f.x0) / dx), int((c.y - f.y0) / dx)
-        if not (0 <= i < f.nx and 0 <= j < f.ny):
-            continue
-        # the air the debris rides: the model's own ~1.5 km wind round the tornado, relative to the tornado
-        u = float(f.uc[k15][max(j - n, 0):j + n + 1, max(i - n, 0):i + n + 1].mean()) - c.vx
-        v = float(f.vc[k15][max(j - n, 0):j + n + 1, max(i - n, 0):i + n + 1].mean()) - c.vy
-        sp = math.hypot(u, v)
-        ux, uy = (u / sp, v / sp) if sp > 1.0 else (-c.vx / max(math.hypot(c.vx, c.vy), 1e-3), -c.vy / max(math.hypot(c.vx, c.vy), 1e-3))
-        e = min(c.ej, 1.0)
-        L = EJECT_LEN[0] + (EJECT_LEN[1] - EJECT_LEN[0]) * e
-        ex, ey = X[None, :] - c.x, Y[:, None] - c.y
-        along = ex * ux + ey * uy
-        cross = -ex * uy + ey * ux
-        q = cp.clip(along / L, 0.0, 1.0)
-        width = 900.0 + 0.45 * cp.maximum(along, 0.0)                        # it fans out as it goes
-        lat = cp.exp(-0.5 * (cross / width) ** 2)
-        reach = cp.clip((along + 1500.0) / 1500.0, 0.0, 1.0) * cp.clip((L - along) / (0.3 * L), 0.0, 1.0)
-        area = lat * reach
-        top = EJECT_TOP[0] + (EJECT_TOP[1] - EJECT_TOP[0]) * min(c.a, 1.0)
-        vert = cp.clip((top * (1.0 - 0.4 * q[None]) - zlev) / (0.4 * top), 0.0, 1.0)
-        dbz = EJECT_DBZ[0] + (EJECT_DBZ[1] - EJECT_DBZ[0]) * (1.0 - q) * (0.6 + 0.4 * e)
-        z = (10.0 ** (0.1 * dbz) * area * e)[None] * vert
-        add = cp.maximum(add, z.astype(cp.float32))
-    if float(add.max()) <= 1.0e-2:
-        return False
-    # clumpy, not a smooth plume: debris comes in streamers and clusters a few gates across
-    clump = ndimage.uniform_filter(rs.random_sample(add.shape[1:], dtype=cp.float32), size=3)
-    clump = cp.clip((clump - 0.35) / 0.3, 0.0, 1.0) * (0.3 + 1.4 * rs.random_sample(add.shape[1:], dtype=cp.float32))
-    add = add * (clump * _dry(f, env, add.max(axis=0) > 1.0e-2))[None]
+    ux, uy, sp = flow
+    e = min(c.ej, 1.0)
+    L = EJECT_LEN[0] + (EJECT_LEN[1] - EJECT_LEN[0]) * e
+    along, cross = ex * ux + ey * uy, -ex * uy + ey * ux
+    q = cp.clip(along / L, 0.0, 1.0)
+    # a bent, wandering plume with a frayed end, carried along by the wind; never the same twice
+    one = np.random.RandomState((c.shape + 101) & 0x7FFFFFFF)
+    drift = along - 0.5 * sp * t
+    n = lambda a, b, k: _noise(a + 7.0, b + 7.0, c.shape * 17 + k)      # noqa: E731
+    cross = cross - cyc * one.uniform(0.02, 0.22) * L * q * q + 1800.0 * q * (n(drift / 3500.0, cross * 0.0, 1) - 0.5)
+    end = L * (0.65 + 0.7 * n(cross / 1300.0, along * 0.0 + t / 600.0, 2))
+    width = (900.0 + 0.45 * cp.maximum(along, 0.0)) * (0.6 + 0.8 * n(drift / 2200.0, cp.sign(cross) * 3.0, 3))    # it fans out as it goes
+    lat = cp.exp(-0.5 * (cross / width) ** 2)
+    reach = cp.clip((along + 1500.0) / 1500.0, 0.0, 1.0) * cp.clip((end - along) / (0.3 * L), 0.0, 1.0)
+    # streamers along the wind and clusters, not a smooth plume
+    clump = 0.5 * n(drift / 2600.0, cross / 650.0, 4) + 0.3 * n(drift / 900.0, cross / 900.0, 5) + 0.2 * n(drift / 350.0, cross / 350.0, 6)
+    clump = cp.clip((clump - 0.46) / 0.20, 0.0, 1.0) * (0.4 + 1.2 * n(drift / 300.0, cross / 300.0, 7))
+    top = EJECT_TOP[0] + (EJECT_TOP[1] - EJECT_TOP[0]) * min(c.a, 1.0)
+    kt = min(int(np.searchsorted(z_h, EJECT_TOP[1] * 1.5)) + 1, len(z_h))
+    zk = cp.asarray(z_h[:kt], cp.float32)[:, None, None]
+    vert = cp.clip((top * (1.0 - 0.4 * q[None]) - zk) / (0.4 * top), 0.0, 1.0)
+    dbz = EJECT_DBZ[0] + (EJECT_DBZ[1] - EJECT_DBZ[0]) * (1.0 - q) * (0.6 + 0.4 * e)
+    z = (10.0 ** (0.1 * dbz) * lat * reach * e * clump * dry)[None] * vert
     # debris mixed through heavy rain still lowers CC: where it is thick it takes over part of the rain's echo
-    share = cp.clip(add / 10.0 ** (0.1 * EJECT_DBZ[1]), 0.0, 1.0) * EJECT_CLEAR
-    take = share * f.zh[:kt]
-    for a_ in (f.zh, f.zv, f.rz):
-        a_[:kt] *= 1.0 - share
-    add = cp.maximum(add, take)
-    zdr = 10.0 ** (0.1 * cp.clip(1.2 * rs.standard_normal(add.shape, dtype=cp.float32), -3.0, 3.0))
-    rho = cp.clip(0.62 + 0.14 * rs.standard_normal(add.shape, dtype=cp.float32), 0.3, 0.88)
-    f.zh[:kt] += add
-    f.zv[:kt] += add / zdr
-    f.rz[:kt] += rho * add / cp.sqrt(zdr)
-    return True
+    share = cp.clip(z / 10.0 ** (0.1 * EJECT_DBZ[1]), 0.0, 1.0) * EJECT_CLEAR
+    izdr = 10.0 ** (-0.1 * cp.clip(1.2 * rs.standard_normal(z.shape, dtype=cp.float32), -3.0, 3.0))
+    rho = cp.clip(0.70 + 0.12 * rs.standard_normal(z.shape, dtype=cp.float32), 0.3, 0.88)
+    return z, share, izdr, rho
 
 
 # --------------------------------------------------------------- clear air
@@ -3225,23 +3327,26 @@ def _clear_air_outside(acc, radar: Radar, cut: Cut, proj, az0_deg: float, wind) 
 
 
 
-# --------------------------------------------------------------- contamination (RadarPainter's)
-# The clutter / clear-air layer of RadarPainter (app.js getClutter, worker.js buildLevel2), gate by gate:
-# patchy biological and clear-air returns within CONTAM["radius"] km of the radar, denser toward it
-# (two octaves of value noise at "scale" and 2.2 km, plus a per-gate random), min..max dBZ, carrying the
-# low-level wind (here the model's and the sounding's own, add_contamination's air velocity) with a
-# little scatter, SW 1.5-6, ZDR 1.5-5.5, CC 0.35-0.85; stationary ground clutter (GROUND_*): ~0 velocity,
-# ZDR -3..5, CC 0.4-0.85, as strong as the beam pattern lets it be at the ground.  Storm echo wins on
-# reflectivity; the other moments blend from the clutter's to the storm's over "blend" dB of reflectivity
-# difference, so storm edges do not pop out.  The patches drift with the low-level wind and the fine grain is
-# new every scan; the ground clutter stays put.
-# The radar's clear_air amount scales the density (1 = RadarPainter's defaults, 0 = off).
-# the user's RadarPainter settings (2026-10-24): radius 70 km, density 1, -12..36 dBZ, 1 km patches, 10 dB
-# velocity blend; a new random pattern every scan.  (Its stationary clutter core is GROUND_* below now.)
-CONTAM = dict(radius=70.0, density=1.0, max=36.0, min=-12.0, scale=1.0, blend=10.0)
+# --------------------------------------------------------------- contamination: the echo around a radar without storms
+# What a WSR-88D shows around itself on the lowest tilts (the user's KLSX, KILX, KLVX and KDMX examples, 2026-12-27; the
+# numbers below are measured off them): one noisy signal, seen where it crosses the radar's threshold.  Its mean (insects,
+# Bragg scatter, what the clutter filter leaves of the ground) falls with range, farther out in some directions than
+# others, in blotches some km across, with patches of stronger ground clutter 5-45 km out (a sharp near edge, a streaky
+# tail down range); on it BLOOM_SD dB of scatter, partly along the beam (dashes one radial wide, shorter with range),
+# partly gate by gate.  So strong places are dense and blue to green, weak ones a sprinkle of gates just over the
+# threshold, and every place has some of each.  A Doppler cut's threshold is BLOOM_DOPPLER higher: velocity in the
+# strong places only, a mix of in and out with the low-level wind's lean.
+# How much there is, how far it reaches and where the patches are is drawn anew for every run and radar (_bloom) and
+# changes slowly over AP_EVOLVE; the scatter is new every scan.  Storm echo wins on reflectivity; the other moments blend
+# from the clutter's to the storm's over CONTAM_BLEND dB of reflectivity, so storm edges do not pop out.
+# The radar's clear_air amount moves the signal 6 dB per doubling (0 = off).
+CONTAM_BLEND = 10.0              # dB
+CONTAM_MAX = 33.0                # dBZ
+BLOOM_SD = 7.0                   # dB
+BLOOM_DOPPLER = 14.0             # dB
 # On top of it, what a real radar's clear air does: insects and Bragg scatter fill only the boundary
 # layer (BIO_TOP: the echo fades as the beam climbs out of it, so higher tilts show a smaller ring), the
-# bloom grows after sunset (+5 dB and denser at night) and migrating birds then add their own airspeed
+# bloom grows after sunset (stronger, denser and wider at night) and migrating birds then add their own airspeed
 # (BIRD_SPEED, north in spring, south in fall), insects aligned with the wind give their highest ZDR
 # where the beam crosses it broadside, and the towns within TOWN_CLUTTER_KM are fixed clusters of strong,
 # still ground clutter on the low tilts.
@@ -3249,24 +3354,12 @@ BIO_TOP = 1600.0                 # m above ground
 BIRD_SPEED = 9.0                 # m/s
 TOWN_CLUTTER_KM = 60.0
 CLUTTER_FILTERED = 20.0          # dBZ of storm echo: clutter is filtered out of it (no blend)
-# Ground clutter on flat ground: what the beam's lower half and its sidelobes get back from the ground and what
-# stands on it (fields, tree lines, buildings, towers, turbines), the residue the clutter filter leaves.  Its level
-# follows the two-way beam pattern at the targets (-24 (theta / beamwidth)^2 dB, theta the beam centre's angle
-# above them, floored by the sidelobes at GROUND_SIDELOBE), an area target's 1/R and the shadowing of rough ground
-# at grazing angles (10 (R / GROUND_SHADOW_KM)^2 dB): a dense ring of speckle around the radar on the lowest tilt,
-# a few spikes near it on the next ones, none higher up -- and a TDWR's lower, narrower beam sees more of it.  Where
-# it is stays fixed on the ground (patchy by land cover, strong point targets here and there); gate by gate it
-# shuffles every scan as a real radar's does (GROUND_STEADY).  At night the inversion bends the beam down
-# (anomalous propagation): the effective earth radius grows by up to AP_NIGHT x 2 and the clutter reaches farther,
-# in patches that drift over AP_EVOLVE.
-GROUND_CLUTTER = 42.0            # dBZ at 10 km, before the beam pattern and the texture
+# Ground clutter follows the two-way beam pattern at the targets (-24 (theta / beamwidth)^2 dB, theta the beam centre's
+# angle above them, floored by the sidelobes at GROUND_SIDELOBE): the patches and the towns weaken fast with tilt.
 GROUND_TARGET_M = 15.0           # m: the height of what the beam sees on the ground
 GROUND_SIDELOBE = -54.0          # dB, two-way
-GROUND_SHADOW_KM = 28.0
-GROUND_MIN = 5.0                 # dBZ: weaker ground clutter the filter takes out, or is lost in the noise
-AP_NIGHT = 0.35
-AP_EVOLVE = 1200.0               # s: the AP patches' time to drift into a new pattern
-GROUND_STEADY = 0.3              # the share of the clutter gates that are hard targets (the rest flicker scan to scan)
+GROUND_MIN = 5.0                 # dBZ: weaker town clutter the filter takes out, or is lost in the noise
+AP_EVOLVE = 1800.0               # s: the time the pattern takes to change into a new one
 
 
 # One fused CUDA kernel each for _hash01 and _value_noise (the clutter layer calls them thousands of times a
@@ -3358,18 +3451,32 @@ def _site_seed(radar: Radar) -> int:
 _TOWN_CLUTTER: dict = {}          # (radar, tilt geometry) -> the towns' fixed clutter (add_contamination)
 
 
+def _bloom(radar: Radar, run: int) -> dict:
+    """This run's echo around this radar (add_contamination): how far it is over the threshold at the radar (dB), its reach
+    (km), the threshold there (dBZ), and its clutter patches (azimuth rad, near edge km, half width km, length km, dBZ)."""
+    rng = np.random.default_rng([_site_seed(radar), int(run) & 0x7FFFFFFF])
+    lively = float(rng.beta(1.3, 1.3))                                        # a quiet radar .. a busy one
+    near = 0.4 if radar.kind == "dow" else 1.0                               # a truck's small antenna sees it close by only
+    patches = []
+    for _ in range(int(rng.integers(2, 6) + round(8 * lively))):
+        r0 = float(4.0 + 38.0 * rng.beta(1.0, 2.2))
+        patches.append((float(rng.uniform(0.0, 2.0 * math.pi)), near * r0, near * float(rng.uniform(1.6, 5.0) + 0.05 * r0),
+                        near * float(rng.uniform(2.0, 11.0)), float(rng.uniform(6.0, 20.0) + 5.0 * lively)))
+    return dict(seed=int(rng.integers(1, 2 ** 31)), over=float(-4.5 + 12.0 * lively), reach=near * float(rng.uniform(46.0, 66.0)),
+                least=float(rng.uniform(-19.0, -11.0)), patches=patches)
+
+
 def add_contamination(radar: Radar, cut: Cut, data: dict, t: float, drift=(0.0, 0.0), az0_deg: float = 0.0,
-                      when=None, towns=None) -> None:
-    """RadarPainter's clutter / clear-air layer on one sampled cut (in place, after add_noise), with what a
-    real WSR-88D adds to it: ``t`` the scan's model time (s); ``drift`` the 0-1 km ground-relative wind
-    (m/s) its patches move with and its insects line up with; ``when`` the scan's UTC datetime (the bloom
-    grows after sunset, migrating birds fly at night in spring and fall); ``towns`` (n, 3) km east and
-    north of the radar and population (fixed ground clutter).  See CONTAM and BIO_TOP."""
+                      when=None, towns=None, run: int = 0) -> None:
+    """The echo around the radar on one sampled cut (in place, after add_noise): ``t`` the scan's model time (s);
+    ``drift`` the 0-1 km ground-relative wind (m/s) its insects line up with; ``when`` the scan's UTC datetime (the
+    bloom grows after sunset, migrating birds fly at night in spring and fall); ``towns`` (n, 3) km east and north of
+    the radar and population (fixed ground clutter); ``run`` the run's seed (its own pattern: _bloom)."""
     import cupy as cp
     amount = float(radar.clear_air)
     if amount <= 0:
         return
-    c = CONTAM
+    b = _bloom(radar, run)
     ref, has = data["REF"], data["_has"]
     nrad, ng = ref.shape
     R = cut.first + np.arange(ng) * cut.gate
@@ -3388,21 +3495,13 @@ def add_contamination(radar: Radar, cut: Cut, data: dict, t: float, drift=(0.0, 
         if when.month in (3, 4, 5, 8, 9, 10, 11):                         # birds aloft: north in spring, south in fall
             head = math.radians(20.0 if when.month <= 5 else 200.0)
             mig = (BIRD_SPEED * night * math.sin(head), BIRD_SPEED * night * math.cos(head))
-    # the ground clutter's level along the radial (GROUND_*), before its texture
-    ap = AP_NIGHT * night
-    ke = KE_RE * (1.0 + 2.0 * ap)
-    hg_m = np.sqrt(R * R + ke * ke + 2.0 * R * ke * math.sin(el)) - ke + radar.tower_m
-    theta = np.degrees(np.arctan2(hg_m - GROUND_TARGET_M, np.maximum(R, 1.0)))
+    # the beam pattern at the ground, along the radial
+    theta = np.degrees(np.arctan2(h - GROUND_TARGET_M, np.maximum(R, 1.0)))
     pat = np.maximum(-24.0 * (theta / radar.beamwidth) ** 2, GROUND_SIDELOBE)
-    rk = np.maximum(R, 1000.0) / 1000.0
-    g_db = GROUND_CLUTTER + pat - 10.0 * np.log10(rk / 10.0)
-    shade = (rk / (GROUND_SHADOW_KM * (1.0 + 1.5 * ap))) ** 2        # x 10 dB; AP patches stretch it (below)
-    keep = int(np.searchsorted(s, c["radius"])) + 1
+    reach_km = b["reach"] * (1.0 + 0.25 * night)
+    keep = int(np.searchsorted(s, 1.9 * reach_km)) + 1
     if (loss >= 35.0).any():
         keep = min(keep, int(np.argmax(loss >= 35.0)) + 1)
-    reach = g_db - 10.0 * shade / 3.3 + 30.0 > GROUND_MIN                # the strongest texture, the longest reach
-    if reach.any():
-        keep = max(keep, int(np.nonzero(reach)[0][-1]) + 1)
     town_reach = (s < TOWN_CLUTTER_KM + 3.0) & (pat + 8.0 + 48.0 > GROUND_MIN)
     if towns is not None and len(towns) and town_reach.any():
         keep = max(keep, int(np.nonzero(town_reach)[0][-1]) + 1)
@@ -3419,77 +3518,88 @@ def add_contamination(radar: Radar, cut: Cut, data: dict, t: float, drift=(0.0, 
     gi, gj = cp.arange(nrad)[:, None], cp.arange(keep)[None, :]
     hs = lambda k: _hash01(gi + 0 * gj, gj + 0 * gi, scan + k, cp)              # fresh every scan
     hg = lambda k: _hash01(cp.floor(x / 0.25), cp.floor(y / 0.25), base + k, cp)  # fixed on the ground
-    azd = cp.degrees(az) % 360.0 + 0 * sk
-    rg = cp.asarray(R[:keep], dtype=cp.float32)[None, :] + 0 * az
-    hp = lambda k: _hash01(cp.floor(azd / 0.5), cp.floor(rg / cut.gate), base + k, cp)   # per gate, fixed on the ground
     r = sk
-    rad = c["radius"]
-    env = cp.clip(1.0 - (r / rad) ** 1.6, 0.0, 1.0)
-    n1 = _fbm(x / c["scale"], y / c["scale"], scan, 3, cp)                 # a new pattern every scan
-    n2 = _fbm(x / 2.2, y / 2.2, scan + 7, 2, cp)
-    sp = hs(99)
-    field = 0.55 * n1 + 0.32 * n2 + 0.13 * sp
-    th = 1.0 - min(0.98, c["density"] * amount * (1.0 + 0.5 * night)) * env * 0.95
-    hit = (r < rad) & (field > th)
-    q = cp.clip((field - th) / cp.maximum(1.0 - th, 0.02), 0.0, 1.0) ** 0.65
-    cref = c["min"] + (c["max"] - c["min"]) * q * (0.55 + 0.45 * env) + (sp - 0.5) * 4.0 + 5.0 * night - lk
+    # the pattern, changing slowly: how far and how dense each direction is, and blotches some km across
+    ph = t / AP_EVOLVE
+    k0, f = int(math.floor(ph)), ph - math.floor(ph)
+    f = f * f * (3.0 - 2.0 * f)
+
+    def slow(u, v, k, octaves=2):
+        return ((1.0 - f) * _fbm(u, v, (b["seed"] + 7919 * k0 + k) & 0x7FFFFFFF, octaves, cp)
+                + f * _fbm(u, v, (b["seed"] + 7919 * (k0 + 1) + k) & 0x7FFFFFFF, octaves, cp))
+    sector = cp.clip(2.3 * slow(2.2 * cp.sin(az) + 40.0, 2.2 * cp.cos(az) + 40.0, 11, 4) - 0.65, 0.0, 1.0)
+    blotch = cp.clip(2.0 * slow(x / 9.0 + 60.0, y / 9.0 + 60.0, 23, 3) - 0.5, 0.0, 1.0)
+    warm = slow(x / 4.0 + 20.0, y / 4.0 + 80.0, 37, 3) - 0.5
+    # the threshold: what the weakest gates shown read
+    least = np.interp(s[:keep], [0.0, 25.0, 70.0, 120.0], [b["least"], -10.5, -7.0, -3.0]) + (radar.sens_50km + 5.0) * 0.6
+    if cut.kind == "dop":
+        least = least + BLOOM_DOPPLER
+    least = cp.asarray(least, dtype=cp.float32)[None, :]
+    # the mean signal over it, dB
+    far = r / (reach_km * (0.7 + 0.6 * sector))
+    rays = slow(20.0 * cp.sin(az) + 90.0, 20.0 * cp.cos(az) + 90.0, 53) - 0.5       # what stands near the radar: weaker and stronger spokes
+    over = (b["over"] + 6.0 * math.log2(amount) + 3.0 * night - 12.0 * far ** 1.8 + 16.0 * (blotch - 0.5) + 6.0 * (sector - 0.5)
+            + 38.0 * warm + 20.0 * rays * cp.clip(r / 8.0, 0.2, 1.0) - 0.9 * lk)
+    over = cp.maximum(over, -17.0 - 3.0 * far - lk)                           # a few gates, far out
+    if cut.kind == "dop":
+        over = over - BLOOM_DOPPLER
+    # the patches: sharp on the near side, a tail down range, the ground in them uneven
+    wa, wr = _fbm(x / 2.5 + 9.0, y / 2.5 + 9.0, b["seed"] % 100003, 2, cp) - 0.5, _fbm(x / 3.0 + 70.0, y / 3.0, b["seed"] % 100019, 2, cp) - 0.5
+    rough = _fbm(x / 1.4, y / 1.4, b["seed"] % 100043, 2, cp) - 0.5
+    beam = cp.asarray(np.minimum(pat[:keep] + 8.0, 0.0), dtype=cp.float32)[None, :]
+    pdb = cp.full_like(over, -99.0)
+    for n, (a0, r0, wide, length, peak) in enumerate(b["patches"]):
+        side = ((az - a0 + math.pi) % (2.0 * math.pi) - math.pi) * r + 12.0 * wa
+        down = r - r0 * (1.0 + 0.22 * night) + 16.0 * wr
+        fall = (side / wide) ** 2 + cp.where(down < 0.0, (down / 1.8) ** 2, (down / length) ** 1.4)
+        # they come and go a little, each in its own time
+        strong = peak + 6.0 * (float(_value_noise(np.array([ph * 1.5 + 13.0 * n]), np.array([0.0]), b["seed"] % 99991, np)[0]) - 0.5)
+        pdb = cp.maximum(pdb, strong - 8.0 * fall)
+    patch = pdb + beam + 26.0 * rough - least > over
+    over = cp.where(patch, pdb + beam + 26.0 * rough - least, over)
+    # the scatter: along each radial on its own (a little of it shared with the next, more so far out), and gate by gate
+    along = cp.asarray(np.cumsum(cut.gate / 1000.0 / (0.6 + 1.2 / (1.0 + (s[:keep] / 26.0) ** 2))), dtype=cp.float32)[None, :] + 0 * az
+    lane = gi.astype(cp.float32) + 0 * sk
+    share = cp.clip(r / 45.0, 0.12, 0.85)
+    dash = ((1.0 - share) * (_value_noise(along, lane, scan, cp) - 0.5) + share * (_value_noise(along, lane / 2.0, scan + 7, cp) - 0.5)) / (0.24 * cp.sqrt((1.0 - share) ** 2 + share ** 2))
+    p = cp.clip(hs(99), 1e-4, 1.0 - 1e-4)
+    grain = cp.log(p / (1.0 - p)) / 1.81                                     # logistic: a few gates well over the rest
+    cref = least + over + BLOOM_SD * (1.0 * dash + 0.27 * grain)
+    hit = (cref > least) & (hs(5) > 0.07)                                     # (the clutter filter takes a gate here and there)
+    cref = cp.minimum(cref, CONTAM_MAX - 6.0 * hs(41))
     air = data.get("_air_vel")
     air = cp.nan_to_num(air[:, :keep], nan=0.0) if air is not None else cp.zeros_like(cref)
     bird = (mig[0] * cp.sin(az) + mig[1] * cp.cos(az)) * math.cos(el)          # birds' own airspeed, radial
-    cvel = air * (0.7 + 0.6 * n1) + bird + (hs(3) - 0.5) * 2.5
-    csw = 1.5 + 3.0 * hs(5) + 1.5 * n2
+    # the clutter in a gate pulls its velocity toward zero and the few pulses scatter it, dash by dash
+    lean = _value_noise(along, lane, scan + 61, cp) - 0.5
+    cvel = 0.28 * (air + bird) + 23.0 * lean + 5.0 * (hs(9) - 0.5)
+    gale = cp.clip((cp.abs(air) - 18.0) / 12.0, 0.0, 1.0)         # a tornado's or a gust front's wind shows through
+    cvel = cvel + gale * (air + 2.5 * (hs(9) - 0.5) - cvel)
+    csw = 1.5 + 4.0 * hs(15)
     # insects line up with the wind: highest ZDR where the beam crosses it broadside
     wdir = math.atan2(drift[0], drift[1])
     cross = cp.sin(az - wdir) ** 2
     # (1-3 dB typical, ~4.5 at most broadside: 5-7 dB everywhere read as noise next to a storm's 0-3 dB rain)
-    czdr = 0.6 + 3.2 * cross * (0.6 + 0.4 * n2) + (hs(11) - 0.5) * 1.5
+    czdr = 0.6 + 3.2 * cross * (0.6 + 0.4 * blotch) + (hs(11) - 0.5) * 1.5
+    czdr = cp.where(patch, -3.0 + 8.0 * hs(29), czdr)
     ccc = 0.35 + 0.5 * hs(13)
     hit = hit & (cref > -30.0)
-    # the ground clutter (GROUND_*): land cover sets how much of the ground returns and how strongly, the gates
-    # speckle, a few point targets stand out, and at night AP patches carry it farther
-    # land cover in patches of a few km (open fields return little, woods and buildings a lot); how rough the ground
-    # is (and so how far the shadowing lets the clutter reach) changes over tens of km, and AP's reach with it
-    land = _fbm(x / 3.0, y / 3.0, base + 81, 3, cp)
-    big = _value_noise(x / 14.0, y / 14.0, base + 89, cp)
-    stretch = 0.65 + 0.7 * big
-    if ap > 0:
-        # the inversion's ducts come and go: the AP patches drift from one pattern to the next over AP_EVOLVE s
-        ph = t / AP_EVOLVE
-        k0, f = int(math.floor(ph)), ph - math.floor(ph)
-        f = f * f * (3.0 - 2.0 * f)
-        apn = ((1.0 - f) * _value_noise(x / 12.0, y / 12.0, base + 1000 + k0, cp)
-               + f * _value_noise(x / 12.0, y / 12.0, base + 1001 + k0, cp))
-        stretch = stretch * (1.0 + 0.7 * ap * (2.0 * apn - 0.6))
-    sh = cp.asarray(shade[:keep], dtype=cp.float32)[None, :] / stretch ** 2
-    spike = (hg(87) > 0.985).astype(cp.float32)
-    level = cp.asarray(g_db[:keep], dtype=cp.float32)[None, :] - 10.0 * sh
-    # where the clutter is stays put; what each gate returns does not.  Hard targets (towers, buildings, the
-    # point targets: GROUND_STEADY of the gates) hold steady to a dB or so; the rest is vegetation and rough ground
-    # moving in the wind, Rayleigh speckle drawn anew every scan (two independent samples' power: ~4 dB scatter),
-    # and the clutter filter decides it gate by gate every scan, so those gates come and go
-    steady = (hp(91) < GROUND_STEADY) | (spike > 0)
-    e = -cp.log(cp.maximum(hs(43), 1e-6)) - cp.log(cp.maximum(hs(45), 1e-6))
-    flicker = cp.where(steady, 2.0 * (hs(41) - 0.5), 10.0 * cp.log10(e / 2.0) + 1.2)
-    gc = level + 24.0 * (land - 0.5) + 10.0 * (hp(83) - 0.5) + 14.0 * spike + flicker
-    # thinner where it is weaker: a solid ring close in, scattered gates farther out, the point targets last
-    dens = cp.clip((level - GROUND_MIN) / 25.0, 0.08, 1.0)
-    cover = cp.clip(1.7 * land - 0.5, 0.05, 1.0)
-    gc_hit = cp.where(steady, (hp(21) < cover * dens) & (hs(49) > 0.08), hs(47) < cover * dens) | (spike > 0)
     if towns is not None and len(towns):
         # the towns' clutter stands still: worked out once per radar and tilt geometry, not every scan
         tkey = (radar.icao, round(radar.lat, 4), round(radar.lon, 4), round(float(cut.elev), 3), nrad, keep, float(cut.first), float(cut.gate),
-                round(float(az0_deg), 3), len(towns))
+                round(float(az0_deg), 3), len(towns), b["seed"])
         town = _TOWN_CLUTTER.get(tkey)
         if town is None:
             t_db = cp.full(x.shape, -99.0, dtype=cp.float32)
             t_hit = cp.zeros(x.shape, dtype=bool)
             h51, h53 = hg(51), hg(53)
             near = towns[np.hypot(towns[:, 0], towns[:, 1]) < TOWN_CLUTTER_KM]
-            for tx, ty, pop in near[np.argsort(-near[:, 2])][:40]:
+            near = near[np.argsort(-near[:, 2])][:40]
+            for tx, ty, pop in near[np.random.default_rng(b["seed"]).random(len(near)) < 0.25]:        # the filter takes most of them
                 tr = float(np.clip(0.35 + 0.45 * math.log10(max(pop, 300.0) / 1000.0), 0.3, 2.5))     # km
                 d = cp.hypot(x - float(tx), y - float(ty))
                 in_town = (d < tr) & (h51 < 0.55 * (1.0 - d / tr) + 0.15)
-                tdb = 26.0 + 22.0 * h53 * (1.0 - 0.5 * d / tr) + 4.0 * math.log10(max(pop, 300.0) / 3000.0)
+                tdb = 18.0 + 22.0 * h53 * (1.0 - 0.5 * d / tr) + 4.0 * math.log10(max(pop, 300.0) / 3000.0)
                 t_db = cp.where(in_town, cp.maximum(t_db, tdb), t_db)
                 t_hit = t_hit | in_town
             if len(_TOWN_CLUTTER) > 64:
@@ -3499,33 +3609,32 @@ def add_contamination(radar: Radar, cut: Cut, data: dict, t: float, drift=(0.0, 
         # (and flicker a little: trees and traffic among them, the clutter filter now and then taking a gate)
         t_db = town[0] + cp.asarray(pat[:keep] + 8.0, dtype=cp.float32)[None, :] + 5.0 * (hs(55) - 0.5)
         t_hit = town[1] & (hs(57) > 0.15)
-        gc = cp.where(t_hit, cp.maximum(gc, t_db), gc)
-        gc_hit = gc_hit | t_hit
-    gc_hit = gc_hit & (gc > GROUND_MIN)
-    take = gc_hit & ~(gc < cp.where(hit, cref, -99.0))
-    cref = cp.where(take, gc, cref)
-    cvel = cp.where(take, (hs(25) - 0.5) * 1.6, cvel)
-    csw = cp.where(take, 0.5 + 1.5 * hs(27), csw)
-    czdr = cp.where(take, -3.0 + 8.0 * hs(29), czdr)
-    ccc = cp.where(take, 0.4 + 0.45 * hs(31), ccc)
-    hit = hit | gc_hit
+        take = t_hit & (t_db > GROUND_MIN) & ~(hit & (cref >= t_db))
+        cref = cp.where(take, t_db, cref)
+        cvel = cp.where(take, (hs(25) - 0.5) * 1.6, cvel)
+        csw = cp.where(take, 0.5 + 1.5 * hs(27), csw)
+        czdr = cp.where(take, -3.0 + 8.0 * hs(29), czdr)
+        ccc = cp.where(take, 0.4 + 0.45 * hs(31), ccc)
+        hit = hit | take
     # storm echo wins on reflectivity; the rest blend by how far it is above the clutter -- at weak echo
     # edges only: in precipitation (CLUTTER_FILTERED dBZ and up) the clutter filter takes the clutter out,
     # so a storm over a town keeps its own reflectivity and CC (it used to read as a debris signature)
     sref = cp.where(has[:, :keep], ref[:, :keep], -32.0)
-    w = cp.clip((sref - cref) / c["blend"] + 0.5, 0.0, 1.0)
+    w = cp.clip((sref - cref) / CONTAM_BLEND + 0.5, 0.0, 1.0)
     w = cp.where(has[:, :keep], w * w * (3.0 - 2.0 * w), 0.0)
     w = cp.where(sref >= CLUTTER_FILTERED, 1.0, w)
     for name, cv in (("VEL", cvel), ("SW", csw), ("ZDR", czdr), ("RHO", ccc)):
         a = data[name]
         a[:, :keep] = cp.where(hit, w * a[:, :keep] + (1.0 - w) * cv, a[:, :keep])
-    ref[:, :keep] = cp.where(hit & (~has[:, :keep] | ((cref > sref) & (sref < CLUTTER_FILTERED))), cref,
-                             ref[:, :keep])
+    won = hit & (~has[:, :keep] | ((cref > sref) & (sref < CLUTTER_FILTERED)))
+    ref[:, :keep] = cp.where(won, cref, ref[:, :keep])
     has[:, :keep] |= hit
     data["_has"] = has
     contam = cp.zeros(has.shape, dtype=bool)
     contam[:, :keep] = hit
-    data["_contam"] = contam                     # shown below the echo floor, as RadarPainter shows it
+    data["_clutter"] = cp.zeros(has.shape, dtype=bool)      # the gates that are not a storm's (no debris signature there)
+    data["_clutter"][:, :keep] = won
+    data["_contam"] = contam                     # shown below the echo floor
 
 # Ground clutter from the terrain: where the beam meets the hills it returns from their faces, a fixed
 # pattern on the ground with no motion (CC low, ZDR wild), much stronger than the flat ground's.  The
@@ -3564,7 +3673,7 @@ def add_terrain_clutter(radar: Radar, cut: Cut, data: dict, t: float) -> None:
     hs = lambda k: _hash01(gi + 0 * gj, gj + 0 * gi, scan + k, cp)               # fresh every scan
     hg = lambda k: _value_noise(x / 0.6, y / 0.6, base + k, cp)                   # fixed on the ground, blotchy
     patch = hg(59)
-    # bare rock faces hold steady; the woods on the slopes speckle and come and go scan to scan (GROUND_STEADY)
+    # bare rock faces hold steady; the woods on the slopes speckle and come and go scan to scan
     steady = _hash01(cp.floor(x / 0.25), cp.floor(y / 0.25), base + 75, cp) < 0.5
     e = -cp.log(cp.maximum(hs(77), 1e-6)) - cp.log(cp.maximum(hs(79), 1e-6))
     hit = ((face > 0.02) & (patch > 0.38 + 0.4 * (1.0 - cp.minimum(face / 0.3, 1.0)))     # grazing: sparse
@@ -3585,6 +3694,7 @@ def add_terrain_clutter(radar: Radar, cut: Cut, data: dict, t: float) -> None:
     data["_has"] = has
     if "_contam" in data:
         data["_contam"] = data["_contam"] | take
+        data["_clutter"] = data["_clutter"] | take
 
 
 # --------------------------------------------------------------- sampling
@@ -3613,20 +3723,7 @@ def sample_cut(radar: Radar, cut: Cut, proj: geo.Lambert, fields: list[PatchRada
     """Sample one cut from every patch; returns float arrays per moment.  ``wind`` (heights,
     u, v: the sounding's ground-relative wind) gives clear air outside the patches its motion.
     ``terrain`` (terrain.Terrain): the beam starts at the radar's own ground, the hills block it.
-    A DOW sees no debris balls (the user's choice): its sweeps sample the echo as it was before them;
-    the tornadoes' winds (the couplets) it does see."""
-    if radar.kind == "dow":
-        import contextlib
-        with contextlib.ExitStack() as stack:
-            for f in (fields.values() if isinstance(fields, dict) else fields):
-                if getattr(f, "clean_box", None) is not None:
-                    stack.enter_context(f.without_debris())
-            return _sample_cut(radar, cut, proj, fields, az0_deg, moments, wind, terrain)
-    return _sample_cut(radar, cut, proj, fields, az0_deg, moments, wind, terrain)
-
-
-def _sample_cut(radar: Radar, cut: Cut, proj: geo.Lambert, fields, az0_deg: float = 0.0,
-                moments: tuple | None = None, wind=None, terrain=None) -> dict:
+    A DOW sees no debris (the user's choice); the tornadoes' winds (the couplets) it does see."""
     import cupy as cp
 
     nrad = cut.nrad
@@ -3671,13 +3768,22 @@ def _sample_cut(radar: Radar, cut: Cut, proj: geo.Lambert, fields, az0_deg: floa
         vort, tab = getattr(f, "tornadoes", None), getattr(f, "tornado_winds", None)
         args["nvort"] = 0 if vort is None else len(vort)
         args["nvk"], args["nvr"] = tab.shape[1:] if args["nvort"] else (0, 0)
+        deb = [] if radar.kind == "dow" else getattr(f, "debris", None) or []
+        args["ndeb"] = len(deb)
+        if deb:
+            ends = np.cumsum([0] + [d.a.size for d in deb])
+            deb_args = (cp.asarray([(d.x0, d.y0, d.dx) for d in deb], cp.float32),
+                        cp.asarray([(d.nx, d.ny, len(d.a), at) for d, at in zip(deb, ends.tolist())], cp.int64),
+                        cp.concatenate([d.a.ravel() for d in deb]))
+        else:
+            deb_args = (np.intp(0),) * 3
         if f.lzh is None:                        # fields built without finish(): their logs now
             f.lzh, f.lzv, f.lrz = (cp.log(cp.maximum(a, Z_FLOOR)) for a in (f.zh, f.zv, f.rz))
         _launch("sample_sweep", nrad * ngate,
                 (args, f.z_h, f.lzh, f.lzv, f.lrz, f.kdp, f.vt, f.uc, f.vc, f.wc,
                  f.tke if f.tke is not None else np.intp(0), f.ahi, f.dh,
                  cp.asarray(vort) if args["nvort"] else np.intp(0),
-                 tab if args["nvort"] else np.intp(0),
+                 tab if args["nvort"] else np.intp(0), *deb_args,
                  f.hgt if (blk is not None and f.hgt is not None) else np.intp(0),
                  blk if blk is not None else np.intp(0), acc))
     _clear_air_outside(acc, radar, cut, proj, az0_deg, wind)

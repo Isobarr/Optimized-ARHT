@@ -86,7 +86,6 @@ FFW_ACTIONS = {"base": "Turn around, don't drown when encountering flooded roads
                "catastrophic": ("This is a FLASH FLOOD EMERGENCY. SEEK HIGHER GROUND NOW! This is a dangerous and "
                                 "life-threatening situation. Do not attempt to travel unless you are fleeing an area "
                                 "subject to flooding or under an evacuation order.")}
-TOR_POSSIBLE = "Tornadoes can develop quickly from severe thunderstorms. If you spot a tornado, go at once into a basement or small central room in a sturdy structure."
 CAN_REASON = {"TOR": "The tornadic thunderstorm which prompted the warning has weakened. Therefore, the warning has been "
                      "cancelled. However, gusty winds and heavy rain are still possible with this thunderstorm.",
               "SVR": "The severe thunderstorm which prompted the warning has weakened below severe limits, and no longer "
@@ -350,16 +349,8 @@ class WarnGen:
         order, only those it reaches within the product's time and passes within ~8 km of."""
         if q["sx"] is None or q["smph"] < 3.0:
             return []
-        sp = q["smph"] / MPH
-        ux, uy = math.sin(math.radians(q["sdir"])), math.cos(math.radians(q["sdir"]))
-        out = []
-        for name, x, y, _ in towns:
-            along = (x - q["sx"]) * ux + (y - q["sy"]) * uy
-            across = abs(-(x - q["sx"]) * uy + (y - q["sy"]) * ux)
-            mins = along / sp / 60.0
-            if 0.0 <= mins <= (q["t1"] - q["t0"]) / 60.0 + 1.0 and across <= 8000.0:
-                out.append((name, x, y, mins))
-        return sorted(out, key=lambda a: a[3])
+        sp, to = q["smph"] / MPH, math.radians(q["sdir"])
+        return wa.arrivals(towns, q["sx"], q["sy"], sp * math.sin(to), sp * math.cos(to), (q["t1"] - q["t0"]) / 60.0)
 
     # ---------------------------------------------------------------- checks
     def problems(self, q: dict, follow=None) -> tuple[list, list]:
@@ -469,7 +460,7 @@ class WarnGen:
             return q["loc_text"].strip()
         if q["sx"] is None:
             return ""
-        return self.wc.locate(q["sx"], q["sy"], self.sim.proj)
+        return self.wc.locate(q["sx"], q["sy"], self.sim.proj, near=True)
 
     def _tml(self, q: dict, u0: dt.datetime) -> str:
         if q["sx"] is None:
@@ -495,7 +486,7 @@ class WarnGen:
                 out["source"] = "Radar indicated"
             w = dict(kind=base, tags=tag_list(base, tags) if base != "SPS" else [], gust=int(q["wind"]), hail_in=q["hail"])
             out["impact"] = wa.WarningCenter._impact(w)
-            out["actions"] = wa.ACTIONS[code] + (" " + TOR_POSSIBLE if base == "SVR" and tags.get("tornado_possible") else "")
+            out["actions"] = wa.ACTIONS[code] + (" " + wa.TOR_POSSIBLE if base == "SVR" and tags.get("tornado_possible") else "")
         elif base == "FFW":
             out["hazard"] = "Life threatening flash flooding. Thunderstorms producing flash flooding" if tags["threat"] != "base" \
                 else "Flash flooding caused by thunderstorms"
@@ -839,7 +830,7 @@ class WarnGen:
         """The identifier the product would get: VTEC event for warnings, the watch / discussion number, ..."""
         p = q["product"]
         if p in WARNINGS:
-            etn = self.wc._next
+            etn = self.wc.next_etn(p)
             return dict(etn=etn, id=f"{off['icao']}.{PHEN.get(p, 'SP')}.{'W' if p != 'SPS' else 'S'}.{etn:04d}")
         if p in WATCHES:
             n = self.sim.outlook._w
@@ -976,7 +967,7 @@ class WarnGen:
                      vx=math.sin(math.radians(q["sdir"])) * q["smph"] / MPH, vy=math.cos(math.radians(q["sdir"])) * q["smph"] / MPH,
                      wind=q["wind"] / MPH, hail=q["hail"], report=None)
             w = self.wc.issue_manual(kind, tags, P, (q["t1"] - q["t0"]) / 60.0, q["t0"], now, storm=s)
-            w.update(etn=w["id"], event=eid["id"], office=off, org=self._org(q, off), text=text, product=product,
+            w.update(event=eid["id"], office=off, org=self._org(q, off), text=text, product=product,
                      hazard=self._field(q, auto, "hazard") or w["hazard"], source=self._field(q, auto, "source"),
                      impact=self._field(q, auto, "impact"), fields=self._fields(draft), code_now=self.wc.code(w))
             self._version(w, "NEW", text, q["t0"])
@@ -1093,7 +1084,7 @@ class WarnGen:
             ci = (w.get("office") or {}).get("ci") if manual else w.get("office_ci")
             wfo, city, st = cty.office(ci) if cty and ci is not None else (None, "", "")
             office = (w.get("office") or {}).get("wfo") if manual else wfo
-            event = w.get("event") or f"{cty.icao(wfo) if cty else 'KXXX'}.{PHEN.get(w['kind'], 'SP')}.{'W' if w['kind'] != 'SPS' else 'S'}.{w['id'] % 10000:04d}"
+            event = w.get("event") or f"{cty.icao(wfo) if cty else 'KXXX'}.{PHEN.get(w['kind'], 'SP')}.{'W' if w['kind'] != 'SPS' else 'S'}.{w.get('etn', w['id']) % 10000:04d}"
             tags = list(w["tags"])
             chain, o = [], w
             while o is not None and o.get("replaces") is not None and len(chain) < 20:
@@ -1101,6 +1092,10 @@ class WarnGen:
                 if o is not None:
                     chain.append(dict(v=o["id"], action=f"#{o['id']} {self.wc.code(o)}", t=o["t0"], t1=o["t1"],
                                       text=self.wc._text(o, self.sim.proj, self.sim.start_ms / 1000.0)))
+            if not manual:                                   # and its own versions (severe weather statements)
+                own = [*w.get("past", ()), w] if w.get("past") else []
+                chain = chain[::-1] + [dict(v=i, action=f"{'NEW' if i == 1 else 'SVS'} {self.wc.code(v)}", t=v.get("tv", v["t0"]), t1=v["t1"],
+                                            text=self.wc._text(v, self.sim.proj, self.sim.start_ms / 1000.0)) for i, v in enumerate(own, 1)]
             hist = [{k: v for k, v in h.items() if k != "poly"} for h in w.get("history", [])] if manual else chain
             threat = ("CATASTROPHIC" if "emergency" in tags else "CONSIDERABLE" if ("PDS" in tags or "considerable" in tags) else "")
             if w["kind"] == "SVR":

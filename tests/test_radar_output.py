@@ -125,6 +125,58 @@ def clear_air_outside_float64(acc, radar, cut, proj, az0_deg, wind):
         acc[..., 9] += wa * va
 
 
+class BloomTests(unittest.TestCase):
+    """The echo around a radar without storms (add_contamination)."""
+    @staticmethod
+    def scan(run=1, t=600., kind='surv', elev=.5, amount=1., storm=None, icao='KILX', radar_kind='wsr88d'):
+        r = rd.Radar(icao, 40.15, -89.34, clear_air=amount, kind=radar_kind)
+        cut = rd.Cut(elev, kind, 1.0, nyquist=28.0, super_res=True)
+        shape = (720, 1000)
+        d = {m: cp.zeros(shape, 'f') for m in ('REF', 'VEL', 'SW', 'ZDR', 'RHO')}
+        d['REF'][:] = -99.; d['_has'] = cp.zeros(shape, bool)
+        if storm:
+            d['REF'][100:200, 60:160] = storm; d['RHO'][100:200, 60:160] = .98; d['_has'][100:200, 60:160] = True
+        rd.add_contamination(r, cut, d, t, (4., 7.), run=run)
+        return {k: cp.asnumpy(v) for k, v in d.items()}
+
+    def test_every_run_and_radar_has_its_own_pattern_and_a_scan_repeats_exactly(self):
+        blur = lambda d: d['_has'][:, :240].reshape(36, 20, 12, 20).mean((1, 3)).ravel()
+        a, same, later = self.scan(), self.scan(), self.scan(t=660.)
+        np.testing.assert_array_equal(a['REF'], same['REF'])
+        self.assertLess((a['_has'] & later['_has']).sum() / a['_has'].sum(), .9, 'the dashes are new every scan')
+        self.assertGreater(np.corrcoef(blur(a), blur(later))[0, 1], .9, 'in the same places')
+        for other in (self.scan(run=2), self.scan(icao='KLVX')):
+            self.assertLess(np.corrcoef(blur(a), blur(other))[0, 1], .9)
+
+    def test_it_is_dense_by_the_radar_ragged_with_range_and_uneven_by_direction(self):
+        covers = []
+        for run in range(1, 9):
+            h = self.scan(run=run)['_has']
+            near, mid, far = h[:, 5:30].mean(), h[:, 80:160].mean(), h[:, 400:].mean()
+            self.assertGreater(near, mid); self.assertGreater(mid, far); self.assertLess(far, .01)
+            by = h[:, 60:240].reshape(24, 30, 180).mean((1, 2))
+            self.assertGreater(by.max(), 1.5 * by.min())
+            # dashes: gates switch on and off less often along the beam than across it
+            m = h[:, 40:120]
+            self.assertGreater((m[1:] ^ m[:-1]).mean(), 1.3 * (m[:, 1:] ^ m[:, :-1]).mean())
+            covers.append(mid)
+        self.assertGreater(max(covers), 1.5 * min(covers), 'quiet radars and busy ones')
+
+    def test_it_shrinks_with_tilt_and_turns_off(self):
+        n = [self.scan(elev=e)['_has'].sum() for e in (.5, 1.8, 6.)]
+        self.assertGreater(n[0], n[1]); self.assertGreater(n[1], n[2])
+        self.assertEqual(self.scan(amount=0.)['_has'].sum(), 0)
+        self.assertLess(self.scan(kind='dop')['_has'].sum(), n[0])
+
+    def test_a_storm_keeps_its_own_echo_and_clutter_is_marked(self):
+        for run in range(1, 6):
+            d = self.scan(run=run, storm=35.)
+            box = np.s_[100:200, 60:160]
+            self.assertTrue((d['REF'][box] == 35.).all()); self.assertTrue((d['RHO'][box] > .97).all())
+            self.assertFalse(d['_clutter'][box].any())
+            self.assertTrue((d['_clutter'] | (d['REF'] < 34.) | (d['RHO'] > .97)).all(), 'low CC in strong echo is marked as clutter')
+
+
 class ClearAirTests(unittest.TestCase):
     def test_pruned_float32_clear_air_matches_the_full_float64_layer(self):
         proj = SimpleNamespace(convergence=lambda lon: 0.5)

@@ -79,37 +79,90 @@
         <label class="set-row">Background <select id="basemap" title="The map under the radar and the 3-D view's ground: plain, OpenStreetMap (light or dark) or satellite imagery (Esri World Imagery, optionally with roads and place names). Tiles come from the internet once and are kept in output/cache/tiles"><option value="plain">Plain map</option><option value="osm">OpenStreetMap</option><option value="osmdark">OpenStreetMap dark</option><option value="sat">Satellite</option><option value="satlabels">Satellite + labels</option></select></label>
         <div class="set-checks">
           <label class="chk" title="Grid products: smooth, values interpolated between the cells (on the GPU) and shaded as a continuous gradient (off: one block per grid cell). Radar products: GR2Analyst-style smoothing between gates"><input id="smooth" type="checkbox" checked> Smooth</label>
-          <label class="chk"><input id="showPatches" type="checkbox" checked> Patches</label>
-          <label class="chk" title="The storm-start markers: the crosses (and motion arrows) where cells were placed or started on their own (updraft pushes, bubbles, core pushes), and the nudger cells' paths"><input id="showCells" type="checkbox" checked> Cell markers</label>
-          <label class="chk"><input id="showCounties" type="checkbox" checked> Counties</label>
-          <label class="chk" title="Tropics runs: each cyclone's track (coloured by category, a dot every 6 h) and the L at its centre"><input id="showCycTrack" type="checkbox" checked> Hurricane tracks and L</label>
-          <label class="chk" title="The automatic warnings on the run's storms: special weather statements, severe thunderstorm and tornado warnings, PDS and tornado emergencies (also a GR2Analyst placefile, Radar tab)"><input id="showWarnings" type="checkbox" checked> Warnings</label>
-          <label class="chk" title="Simulated METARs at the real ASOS / AWOS airports around the run, every 10 model minutes: wind barb, temperature (red), dewpoint (green), gust (orange), weather (blue). Click a station for its full observation, its peak gusts and its last hours (also a GR2Analyst placefile, Radar tab)"><input id="showMetars" type="checkbox" checked> METARs</label>
-          <label class="chk" title="Each tornado's path, colored by its estimated EF rating, as an NWS office rates one off the radar: the 0.5° Vrot (33 kt EF1, 42 EF2, 52 EF3, 63 EF4, 74 EF5), at least EF1 with a debris signature (CC under 0.80), no higher than EF3 without one"><input id="showTorTracks" type="checkbox" checked> Tornado tracks</label>
         </div>
-        <details class="chk-menu" title="Cloud-to-ground lightning on the map (also a GR2Analyst placefile, Radar tab). Show: each new strike flashes as a bolt for 10 seconds, then is gone. Total lightning: the whole last hour stays on the map, coloured by age (yellow 0-20 min, orange 20-40, red 40-60), as PlacefileNation draws it.">
-          <summary>Lightning</summary>
-          <div class="chk-menu-list">
+      </div>
+      <h3 class="wf-h">Overlays</h3>
+      <div id="overlays" class="set-block">
+        <div class="set-row set-btns">
+          <button id="ovNone" type="button" title="Switch every overlay off">Hide all</button>
+          <button id="ovReset" type="button" title="Every overlay as it comes">Defaults</button>
+        </div>
+        <div class="ov-group" title="The run's warnings and the ones you issue. Colors: Radar tab, Warning colors. Fill, outline and labels: WarnGen tab, Map display">
+          <h4>Warnings</h4>
+          <div class="set-checks">
+            <label class="chk"><input id="showTOR" type="checkbox" checked> Tornado</label>
+            <label class="chk"><input id="showSVR" type="checkbox" checked> Severe thunderstorm</label>
+            <label class="chk"><input id="showFFW" type="checkbox" checked> Flash flood</label>
+            <label class="chk"><input id="showSPS" type="checkbox" checked> Special weather statement</label>
+          </div>
+        </div>
+        <div class="ov-group">
+          <h4>Watches and outlooks</h4>
+          <div class="set-checks">
+            <label class="chk" title="Tornado and severe thunderstorm watches, by county. Click a watch's label for its text"><input id="showWatch" type="checkbox" checked> Watches</label>
+            <label class="chk" title="The dashed areas (MD). Click one's label for its text"><input id="showMcd" type="checkbox" checked> Mesoscale discussions</label>
+            <label class="chk" title="The outlooks issued in the WarnGen tab"><input id="showOutlook" type="checkbox" checked> Convective outlooks</label>
+            <label class="chk" title="The flood watches issued in the WarnGen tab"><input id="showFFA" type="checkbox" checked> Flood watches</label>
+            <label class="chk" title="The name and number on each watch, discussion, outlook and flood watch"><input id="showProdLabels" type="checkbox" checked> Labels</label>
+          </div>
+          <label class="set-row">Fill <input id="prodFill" type="range" min="0" max="0.5" step="0.02" value="0.1" title="How strongly the watches are filled in (0: outlines only)"></label>
+          <label class="set-row">Outline <input id="prodThick" type="range" min="0.5" max="3" step="0.25" value="1" title="How thick the watches' and discussions' outlines are"></label>
+        </div>
+        <div class="ov-group">
+          <h4>Storms on radar</h4>
+          <div class="set-checks">
+            <label class="chk" title="Each tornado's path, colored by its estimated EF rating, as an NWS office rates one off the radar: the 0.5° Vrot (33 kt EF1, 42 EF2, 52 EF3, 63 EF4, 74 EF5), at least EF1 with a debris signature (CC under 0.80), no higher than EF3 without one"><input id="showTorTracks" type="checkbox" checked> Tornado tracks</label>
+            <label class="chk" title="On the radar products (reflectivity, velocity and the rest), as GR2Analyst draws it: a triangle on each storm's hail core, coloured by its maximum expected size (green 1 in, yellow 2.25, red 3.5, magenta 4.75) with the whole inches in it. Click one for its exact size"><input id="icoHail" type="checkbox" checked> Hail icons</label>
+            <label class="chk" title="On the radar products (reflectivity, velocity and the rest), as GR2Analyst draws them: an arrow ring for a mesocyclone aloft, an inverted triangle for rotation at the lowest tilt, underlined with a tornado debris signature; green, yellow, red, magenta from weak to extreme. Click one for its numbers"><input id="icoTvs" type="checkbox" checked> TVS icons</label>
+            <label class="chk" title="Tropics runs: each cyclone's track (coloured by category, a dot every 6 h) and the L at its centre"><input id="showCycTrack" type="checkbox" checked> Hurricane tracks and L</label>
+          </div>
+        </div>
+        <div class="ov-group" title="The storm chasers' reports on the map: tornadoes (each one's stage and the chasers' words, a photo from the 3-D view), hail sizes, wall clouds and funnel clouds. A spotter's report is what makes a tornado or severe thunderstorm warning an observed one. Click a report for its card">
+          <h4>Reports</h4>
+          <div class="set-checks">
+            <label class="chk"><input id="repTornado" type="checkbox" checked> Tornado</label>
+            <label class="chk"><input id="repHail" type="checkbox" checked> Hail</label>
+            <label class="chk"><input id="repWall" type="checkbox" checked> Wall cloud</label>
+            <label class="chk"><input id="repFunnel" type="checkbox" checked> Funnel cloud</label>
+          </div>
+        </div>
+        <div class="ov-group" title="Cloud-to-ground lightning on the map (also a GR2Analyst placefile, Radar tab). Show: each new strike flashes as a bolt for 10 seconds, then is gone. Total lightning: the whole last hour stays on the map, coloured by age (yellow 0-20 min, orange 20-40, red 40-60), as PlacefileNation draws it.">
+          <h4>Lightning</h4>
+          <div class="set-checks">
             <label class="chk"><input id="showLightning" type="checkbox" checked> Show lightning</label>
             <label class="chk"><input id="showLightningAll" type="checkbox"> Total lightning (last hour)</label>
           </div>
-        </details>
-        <details class="chk-menu" title="The storm chasers' reports on the map: tornadoes (each one's stage and the chasers' words, a photo from the 3-D view), hail sizes, wind gusts, wall clouds and funnel clouds. A spotter's report is what makes a tornado or severe thunderstorm warning an observed one. Click a report for its card">
-        <summary>Reports</summary>
-        <div class="chk-menu-list">
-          <label class="chk"><input id="repTornado" type="checkbox" checked> Tornado</label>
-          <label class="chk"><input id="repHail" type="checkbox" checked> Hail</label>
-          <label class="chk"><input id="repWind" type="checkbox" checked> Wind</label>
-          <label class="chk"><input id="repWall" type="checkbox" checked> Wall cloud</label>
-          <label class="chk"><input id="repFunnel" type="checkbox" checked> Funnel cloud</label>
         </div>
-        </details>
+        <div class="ov-group">
+          <h4>Map and stations</h4>
+          <div class="set-checks">
+            <label class="chk" title="Simulated METARs at the real ASOS / AWOS airports around the run, every 10 model minutes: wind barb, temperature (red), dewpoint (green), gust (orange), weather (blue). Click a station for its full observation, its peak gusts and its last hours (also a GR2Analyst placefile, Radar tab)"><input id="showMetars" type="checkbox" checked> METARs</label>
+            <label class="chk"><input id="showCounties" type="checkbox" checked> Counties</label>
+            <label class="chk"><input id="showCities" type="checkbox" checked> Cities</label>
+            <label class="chk" title="The run's radars and DOWs, or the ones the next run gets"><input id="showRadars" type="checkbox" checked> Radar sites</label>
+            <label class="chk" title="100 and 230 km around each radar, 30 and 60 km around a DOW"><input id="showRings" type="checkbox" checked> Radar range rings</label>
+          </div>
+        </div>
+        <div class="ov-group">
+          <h4>Model and setup</h4>
+          <div class="set-checks">
+            <label class="chk"><input id="showPatches" type="checkbox" checked> Patches</label>
+            <label class="chk" title="The finer grids on the storms, with their spacing"><input id="showNests" type="checkbox" checked> Nests</label>
+            <label class="chk" title="The tornado zoom's box and the path of the pressure minimum it follows"><input id="showTorZoom" type="checkbox" checked> Tornado zoom box</label>
+            <label class="chk" title="The storm-start markers: the crosses (and motion arrows) where cells were placed or started on their own (updraft pushes, bubbles, core pushes), and the nudger cells' paths"><input id="showCells" type="checkbox" checked> Cell markers</label>
+            <label class="chk" title="Where storms may start: the firing area, the start zones, the outbreak square, and the outline drawn for the domain"><input id="showAreas" type="checkbox" checked> Storm areas</label>
+            <label class="chk" title="The boundaries and lows placed in the Fronts tab"><input id="showFronts" type="checkbox" checked> Fronts</label>
+            <label class="chk"><input id="showAirmass" type="checkbox" checked> Air mass shading</label>
+            <label class="chk" title="The wind, cold pool and inflow strokes, and the sounding pockets"><input id="showBrushes" type="checkbox" checked> Brush strokes</label>
+          </div>
+        </div>
+        <p class="meta">Remembered in this browser. Only this map changes: GR2Analyst's placefiles keep everything.</p>
       </div>
       <h3 class="wf-h">Tools</h3>
       <div class="set-block set-btns">
         <button id="toolMove" class="tool" title="Move patches and nests by hand during a run: drag a patch (anywhere inside it) or a nest (white box) to a new place. A patch stays there 15 min, then follows its storms again (hold Shift while dropping: locked there until you click Follow in its list, Storms tab). A nest dropped on a storm follows that storm from then on. Click a storm without dragging: a nest is added on it (up to 3 by hand)">Move</button>
         <button id="toolVolume" class="tool" title="3-D view: drag a box on the map around a storm and see it in 3-D (reflectivity, updrafts, vorticity, or the cloud as the eye sees it), like GR2Analyst's volume explorer; orbit, fly or stand on the ground, and go back in time like the radar's replay">3-D view</button>
-        <button id="toolLoop" class="tool" title="Make an animated GIF loop of a radar product at a tilt over any range of volumes, framed on the map in view">Loop maker</button>
+        <button id="toolLoop" class="tool" title="Make a video (up to 4K at 60 fps) or GIF loop of up to four radar products, on the map in view or following a storm or tornado">Loop maker</button>
         <button id="toolSurvey" class="tool" title="Every tornado of the run, rated and named, with its damage survey (Google Earth, GR2Analyst placefile)">Tornado list</button>
         <button id="shiftLatch" class="tool touch-only" type="button" aria-pressed="false" title="Stands in for holding Shift on a touch screen: the Move tool locks a dropped patch there, and dragging a low's L moves only the meeting point">⇧ Shift</button>
       </div>
@@ -623,7 +676,6 @@
       </div>
       <div class="row checks">
         <label title="Hold the air mass behind the boundary to its set temperature, moisture and wind, so a front lasts for hours and moves as set"><input id="bKeep" type="checkbox"> Keep the air mass</label>
-        <label><input id="showAirmass" type="checkbox" checked> Shade air masses</label>
       </div>
       <div class="row buttons"><button id="bApply" class="primary hidden">Apply changes</button><button id="bCancel" class="hidden">Cancel</button></div>
       <p class="hint">Times count from the start of the run.</p>
@@ -680,7 +732,7 @@
       <h3>Signal &amp; processing</h3>
       <div class="row grid2">
         <label>Echo floor (dBZ) <input id="radarFloor" type="number" value="-5" step="1"></label>
-        <label title="RadarPainter's clutter / clear-air layer: patchy insect and clear-air returns out to ~70 km carrying the low-level wind (so the inflow and the whole circulation show outside the rain), a stationary ground-clutter core within ~12 km, on the lowest tilts only (gone by 2.2 deg), blended into storm echo over 15 dB; plus a light sprinkle of noise speckle farther out. 1 = RadarPainter's defaults, 2 = denser, 0 = none">Clear air / insects <input id="radarClearAir" type="number" value="1" min="0" max="3" step="0.25"></label>
+        <label title="The echo around a radar without storms: a weak core that breaks into radial dashes, thinning out unevenly to 50-90 km, with a few stronger ground clutter patches in it. It carries the low-level wind, grows at night, shrinks on the higher tilts, and has a new random pattern for every run and radar. 1 = normal, 2 = denser, 0 = none">Clear air / insects <input id="radarClearAir" type="number" value="1" min="0" max="3" step="0.25"></label>
       </div>
       <div class="row checks">
         <label title="Off: Level II velocities fold at each cut's Nyquist (26-33 m/s), as a real radar sends them. The map always shows the true velocity"><input id="radarDealias" type="checkbox" checked> Dealias velocity</label>
@@ -883,7 +935,7 @@
           <label class="chk"><input id="wgCountdown" type="checkbox" checked> Expiration countdowns</label>
           <label class="chk"><input id="wgSeverity" type="checkbox" checked> Severity indicators</label>
         </div>
-        <p class="hint">Colors: Radar tab → Warning colors. The Warnings switch in Settings → Map shows or hides them all.</p>
+        <p class="hint">Colors: Radar tab → Warning colors. Settings → Overlays shows or hides each kind.</p>
       </div>
     </section>
 
@@ -1138,15 +1190,17 @@
       <div class="vol-ctl">
         <select id="volCam" title="Orbit: turn around the box. Free camera: fly anywhere (W A S D, Q / E down / up, Shift faster, drag to look, wheel for speed). From the ground: a chaser's eye 2 m up (W A S D to drive, drag to look)"><option value="orbit">Orbit</option><option value="free">Free camera</option><option value="ground">From the ground</option></select>
         <select id="volField" title="What to show"><option value="dbz">Reflectivity</option><option value="w">Vertical velocity</option><option value="zeta">Vertical vorticity</option><option value="pp" class="volTorOpt">Pressure drop</option></select>
-        <select id="volMode" title="Isosurface: a lit solid surface at the threshold (GR2Analyst's look). Volume: everything above it, see-through, in the color table's colors. Cloud: what the storm looks like to the eye -- its cloud and rain lit by the sun, with their shadows"><option value="iso">Isosurface</option><option value="vol">Volume</option><option value="cloud">Cloud (realistic)</option></select>
+        <select id="volMode" title="Isosurface: a lit solid surface at the threshold (GR2Analyst's look). Volume: everything above it, see-through, in the color table's colors. Cloud: what the storm looks like to the eye -- its cloud and rain lit by the sun, with their shadows"><option value="cloud">Cloud (realistic)</option><option value="vol">Volume</option><option value="iso">Isosurface</option></select>
         <label id="volThrLbl" title="The value the surface is drawn at (isosurface) or the weakest shown (volume)">Threshold <input id="volThr" type="range"> <span id="volThrV" class="vol-num"></span></label>
         <label title="How see-through the volume is (volume mode), how thick the cloud and rain look (cloud mode)"><span id="volOpaName">Opacity</span> <input id="volOpa" type="range" min="0.05" max="1" step="0.05" value="0.5"></label>
         <label id="volSunLbl" class="hidden" title="Where the sun is (compass direction)">Sun <input id="volSun" data-dial type="range" min="0" max="359" step="5" value="235"></label>
         <label id="volSunHLbl" class="hidden" title="How high the sun is (degrees): low sun gives long shadows and golden light on the storm's side">Sun height <input id="volSunH" type="range" min="3" max="75" step="1" value="30"></label>
-        <label title="Stretches the heights (the storm is 15 km tall and 50 km across)">Height × <input id="volEx" type="range" min="1" max="6" step="0.5" value="3"></label>
+        <label title="Stretches the heights (the storm is 15 km tall and 50 km across)">Height × <input id="volEx" type="range" min="1" max="6" step="0.5" value="1"></label>
         <label class="chk" title="Vertical velocity / vorticity: the downdrafts or anticyclonic rotation too, at minus the threshold"><input id="volBoth" type="checkbox"> Negative too</label>
         <label class="chk" title="Keep loading the newest model step while the run is live (every 8 s); untick it, or move the time slider, to look at the past"><input id="volLive" type="checkbox" checked> Live</label>
         <label id="volTreesLbl" class="chk hidden" title="Cloud mode, free and ground cameras: trees where the real land has them (ESA WorldCover, 10 m), a few km around the camera. With Plain map picked on the map bar the ground is painted from the real land cover too (fields, woods, towns, water) with the real roads (OpenStreetMap); with a satellite map you see the photo, sharp close up. Needs the internet the first time (kept in output/cache)"><input id="volTrees" type="checkbox" checked> Trees</label>
+        <label id="volTorEstLbl" class="chk hidden" title="Cloud mode: the run's tracked tornadoes its grid is too coarse to make a funnel of, drawn as fine volumetric cloud and dust. The place and wind are the run's; the width comes from the wind, the height from the cloud base, the texture is made up. A tornado zoom makes its own funnel instead"><input id="volTorEst" type="checkbox" checked> Tornado (est.)</label>
+        <button id="volTorCam" class="vol-btn hidden" title="Turn the view around the strongest estimated tornado, close by; again for the whole storm">Look at tornado</button>
         <label id="volRainLbl" class="hidden" title="Cloud mode: how thick the rain, graupel and hail look, times the model's (0: hidden, to see through the precipitation core; 1: as the model has it; up to 5: heavy curtains). The cloud itself is the Density slider">Rain <input id="volRain" type="range" min="0" max="5" step="0.1" value="1"></label>
         <label id="volDetailLbl" class="hidden" title="Cloud mode: the cloud's small-scale structure the grid is too coarse for -- ragged edges, billows and towers, rain in curtains (made up from noise, on top of the model's cloud)">Detail <input id="volDetail" type="range" min="0" max="1" step="0.05" value="0.7"></label>
         <label id="volReliefLbl" class="hidden" title="Cloud mode: light the cloud's own lumps and towers (its surface facing the sun bright, the far side dark), like a research volume rendering">Relief <input id="volRelief" type="range" min="0" max="1" step="0.05" value="0.6"></label>

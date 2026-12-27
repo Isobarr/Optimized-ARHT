@@ -15,8 +15,11 @@ which would make every one a baseball-hail storm), the low-level rotation (radar
 STORM_R of each followed updraft.  Storms near one another that need a new SPS or SVR at the same look share one polygon around them all
 (MERGE_R), as the NWS warns a cluster or a line; a TOR stays on its own circulation.  A storm keeps its warning while it stays inside the polygon; once it
 leaves it, or the warning runs out while it still qualifies, a new one is issued ahead of it.  A tornado
-warning is upgraded to PDS / emergency in place, as a severe weather statement would.  A spotter's report
-(reports.py) makes a warning observed.  The polygon is storm-based, its corners and edges pulled onto nearby county
+warning is upgraded to observed / PDS / emergency by a severe weather statement on it, which also goes out every
+STATEMENT_EVERY with the storm's new place and the ground it has passed taken off the polygon; a warning no storm
+calls for any more is cancelled (_follow_up).  A spotter's report
+(reports.py) makes a warning observed, and so does the radar itself: a debris signature (a CC drop) at the
+tornado or very strong rotation (Tornado.radar_confirmed), "Radar confirmed tornado".  The polygon is storm-based, its corners and edges pulled onto nearby county
 lines (counties.py), and kept off the other active warnings of its kind (_apart).  Drawn in GR2Analyst's NWS
 colours (a colour line in a black casing, heavier as the product escalates) as a placefile with a TimeRange per
 warning in the polling feed's clock; its hover is the product as the NWS issues it (_text).
@@ -38,13 +41,14 @@ WARN_EVERY = 60.0           # s of model time between looks at the storms
 STORM_R = 12000.0           # m around each updraft
 MS_MPH = 2.23694
 MIN_AGE = 600.0             # s a storm has been followed before it is warned
+HAIL_SEP = 8000.0           # m: two storms' hail cores closer than this are one core, one hail icon on the map
 # hail size (in) from the 0-3 km maximum reflectivity (dBZ)
 HAIL = ((70.0, 2.75), (67.0, 2.50), (65.0, 1.75), (62.0, 1.25), (60.0, 1.00), (57.0, 0.75), (53.0, 0.50))
 RANK = {"FFW": -1, "SPS": 0, "SVR": 1, "TOR": 2}      # a flash flood warning (WarnGen's) is apart from the storm warnings
 # (minutes valid, back half width km, front half width km, km behind the anchor): SPS / SVR around the
 # storm's forward-flank precipitation, TOR around the tornado or the low-level rotation
-SHAPE = {"SPS": (30, 14.0, 22.0, 12.0), "SVR": (45, 14.0, 24.0, 12.0), "TOR": (20, 5.0, 10.0, 4.0)}
-TOR_LEN = (12000.0, 22000.0)    # m: a tornado warning's length ahead of the tornado, whatever the storm's speed
+SHAPE = {"SPS": (30, 14.0, 22.0, 12.0), "SVR": (45, 14.0, 24.0, 12.0), "TOR": (30, 5.0, 10.0, 4.0)}
+TOR_LEN = (12000.0, 45000.0)    # m: a tornado warning's length ahead of the tornado: where it gets while it is valid, within these
 TOR_R = 5000.0              # m: a storm's own low-level rotation, around its updraft (a left split next to a
                             # rotating right mover must not take the neighbour's meso for its own)
 TOR_SAME = 10000.0          # m: a tornado warning this close to the circulation already covers it
@@ -65,6 +69,11 @@ FFD_R = 25000.0             # m around the updraft where its forward flank's ech
 FFD_DBZ = 40.0              # dBZ at the lowest level: the forward flank's core
 TOR_EXTEND = 0.6            # chance a still-tornadic storm's warning is extended in its last 5 minutes
 TOR_EXTEND_LEFT = 300.0     # s
+# after a warning is out (_follow_up), as an office does it: updated by severe weather statements, the ground the storm
+# has passed taken off its polygon, and cancelled once the storm no longer calls for it
+STATEMENT_EVERY = {"TOR": 600.0, "SVR": 900.0}      # s
+CANCEL_AFTER = {"TOR": 600.0, "SVR": 900.0}         # s
+TRIM_KEEP, TRIM_LEAST = 0.15, 0.92                  # shares of its area: never cut under the first, not redrawn over the second
 TOR_VROT = 12.0             # m/s of low-level Vrot for a radar-indicated tornado warning
 # ... or TOR_VROT_MESO under a violent 2-5 km mesocyclone (TOR_UH of updraft helicity, the track's 5-min mean): a
 # 1 km grid spreads the low-level couplet (radar.HOOK_VROT_COARSE), and a long-lived UH 3000 m2/s2 supercell read
@@ -215,6 +224,8 @@ HAIL_IMPACTS = ((2.75, "People and animals outdoors will be severely injured. Ex
                        "vehicles."),
                 (1.0, "Hail damage to vehicles is expected."),
                 (0.5, "Minor hail damage to vegetation is possible."))
+TOR_POSSIBLE = ("Tornadoes can develop quickly from severe thunderstorms. If you spot a tornado, go at once into a basement or "
+                "small central room in a sturdy structure.")
 SOURCES = {"TOR": "Radar indicated rotation", "TORR": "Radar confirmed tornado", "SVR": "Radar indicated",
            "SPS": "Radar indicated"}
 # who reported it (reports.py), as a SOURCE line names them
@@ -329,6 +340,34 @@ def _edge_dist(P: np.ndarray, x: float, y: float) -> float:
     return float(np.hypot(P[:, 0] + f * d[:, 0] - x, P[:, 1] + f * d[:, 1] - y).min())
 
 
+def _county_list(cov) -> str:
+    """'northern McClain, northwestern Cleveland and southern Oklahoma Counties', the most covered first ('' for none)."""
+    from . import counties as cty
+    heads = [(p.lower() + " " if p else "") + cty.county_line(c).split(" in ")[0] for c, p in cov]
+    kinds = {h.rsplit(" ", 1)[-1] for h in heads}
+    plural = {"County": "Counties", "Parish": "Parishes", "Borough": "Boroughs"}
+    end = ""
+    if len(heads) > 1 and len(kinds) == 1 and kinds <= set(plural):
+        k = kinds.pop()
+        heads, end = [h[:-len(k) - 1] for h in heads], " " + plural[k]
+    return ((", ".join(heads[:-1]) + " and " + heads[-1]) if len(heads) > 1 else "".join(heads)) + end
+
+
+def arrivals(towns, x: float, y: float, vx: float, vy: float, minutes: float) -> list:
+    """When a storm at (x, y) moving (vx, vy) m/s reaches each of ``towns`` (name, x, y, ...): [(name, x, y, minutes)] in
+    order, only those it reaches within ``minutes`` and passes within 8 km of."""
+    sp = math.hypot(vx, vy)
+    if sp < 1.34:                                     # 3 mph
+        return []
+    out = []
+    for name, tx, ty, *_ in towns:
+        along, across = ((tx - x) * vx + (ty - y) * vy) / sp, abs((ty - y) * vx - (tx - x) * vy) / sp
+        mins = along / sp / 60.0
+        if 0.0 <= mins <= minutes + 1.0 and across <= 8000.0:
+            out.append((name, tx, ty, mins))
+    return sorted(out, key=lambda a: a[3])
+
+
 def _and_list(names) -> str:
     """'Moore, Norman, and Noble'."""
     names = list(names)
@@ -367,25 +406,40 @@ class WarningCenter:
             got = self._hail_lv = (self.sim.env, hl.levels(T, z_h))
         return got[1]
 
-    def _hail(self, f, sl, z_h, dbz03: float) -> float:
+    def _hail(self, f, sl, z_h, dbz03: float) -> tuple[float, tuple | None]:
         """The storm's hail (in) in window ``sl`` of fields f: the 0-3 km reading, MESH and the scheme's own hail,
-        as far as its updraft in the hail growth zone holds them up (hail.storm_size)."""
+        as far as its updraft in the hail growth zone holds them up (hail.storm_size); and where its core is, the
+        (row, column) of the window's highest MESH (None: no hail aloft)."""
         from . import hail as hl
         import cupy as cp
-        old = hail_size(dbz03)
+        old, core = hail_size(dbz03), None
         try:
             h0, h20, hgz = self._hail_levels(z_h)
-            mesh = float(hl.mesh_mm(f.dbz[(slice(None),) + sl], z_h, h0, h20, cp).max())
+            col = hl.mesh_mm(f.dbz[(slice(None),) + sl], z_h, h0, h20, cp)
+            mesh = float(col.max())
+            if mesh > 0.0:
+                j, i = divmod(int(col.argmax()), col.shape[1])
+                core = (sl[0].start + j, sl[1].start + i)
             k = np.nonzero(hgz)[0]
             if len(k) == 0:
-                return old
+                return old, core
             w = float(f.wc[k[0]:k[-1] + 1][(slice(None),) + sl].max())
             zm = float(np.mean(np.asarray(z_h)[k]))
             rho = 1.225 * math.exp(-zm / 8500.0)
             dm = float(f.hail_d[sl].max()) if getattr(f, "hail_d", None) is not None else None
-            return hl.storm_size(old, mesh, w, rho, dm)
+            return hl.storm_size(old, mesh, w, rho, dm), core
         except Exception:                                    # noqa: BLE001 -- the 0-3 km reading, as before
-            return old
+            return old, core
+
+    def hail_json(self) -> list:
+        """The storms' hail cores for the map's hail icons (app.js hailIcon), biggest first, one per HAIL_SEP: the radar's
+        estimate at the latest look, not the chasers' reports."""
+        keep = []
+        for s in sorted((s for s in self.last_storms if s["hail_radar"] > 0.0), key=lambda s: -s["hail_radar"]):
+            if all(math.hypot(s["hx"] - k["x"], s["hy"] - k["y"]) >= HAIL_SEP for k in keep):
+                keep.append({"storm": s["storm"], "x": round(s["hx"]), "y": round(s["hy"]), "size": s["hail_radar"],
+                             "dbz": round(s["dbz"])})
+        return keep
 
     def _assess(self, fields: dict, t: float) -> list[dict]:
         import cupy as cp
@@ -416,7 +470,8 @@ class WarningCenter:
             sl = (slice(max(j - n, 0), j + n + 1), slice(max(i - n, 0), i + n + 1))
             wind = float(cp.hypot(f.uc[0][sl], f.vc[0][sl]).max())
             dbz = float(f.dbz[k2:k7 + 1][(slice(None),) + sl].max())
-            hail_in = self._hail(f, sl, z_h, dbz)
+            hail_in, core = self._hail(f, sl, z_h, dbz)
+            hx, hy = (x, y) if core is None else (f.x0 + (core[1] + 0.5) * dx, f.y0 + (core[0] + 0.5) * dx)
             if id(f) not in vrots:
                 vrots[id(f)] = rd.lowlevel_vrot(f.uc, f.vc, z_h, dx, getattr(f, "cyc", 1.0))
             nr = max(int(TOR_R / dx), 1)
@@ -440,15 +495,17 @@ class WarningCenter:
             best = max(tor, key=lambda c: c.s) if tor else None
             tx, ty = (best.x, best.y) if best is not None else (x, y)
             # what chasers have reported near it (reports.py) counts as much as the model's own estimate; a
-            # spotter's report on the tornado makes its warning observed, a severe hail or wind report the SVR's
+            # spotter's report on the tornado makes its warning observed, a severe hail or wind report the SVR's.  So does
+            # the radar's own look at it: a debris signature, or very strong rotation (radar.STRONG_ROT)
             rep_hail, rep_mph = sim.reports.storm_obs(x, y, t)
             sev_obs = rep_hail >= 1.0 or rep_mph >= 58.0
             report = (sim.reports.reported_near(float(tx), float(ty)) if tor
                       else sim.reports.storm_report_near(x, y) if sev_obs else None)
+            radar = any(c.radar_confirmed(t) for c in tor)
             out.append(dict(storm=tr.id, x=x, y=y, vx=vx, vy=vy, w=w, age=t - tr.born, dbz=dbz, uh=tr.rotation(),
                             wind=max(wind, rep_mph / MS_MPH), hail=max(hail_in, rep_hail), wind_radar=wind,
-                            hail_radar=hail_in, vrot=vrot, tornado=bool(tor), twind=twind, cx=cx, cy=cy,
-                            tx=float(tx), ty=float(ty), observed=bool(tor) and report is not None,
+                            hail_radar=hail_in, hx=float(hx), hy=float(hy), vrot=vrot, tornado=bool(tor), twind=twind, cx=cx, cy=cy,
+                            tx=float(tx), ty=float(ty), observed=bool(tor) and (report is not None or radar), radar=radar,
                             sev_obs=sev_obs, report=report))
         return out
 
@@ -457,7 +514,7 @@ class WarningCenter:
         k = self.sim.storm_scale(s["x"], s["y"])          # low-CAPE storms: sim.STORM_W_GAIN
         rotating = s["vrot"] >= TOR_VROT or (s["vrot"] >= TOR_VROT_MESO and s["uh"] >= TOR_UH * k)
         if s["tornado"] or (rotating and s["w"] >= TOR_W * k and s["age"] >= TOR_AGE * k):
-            tags = ["observed" if s["observed"] else "radar indicated"]      # a spotter's report makes it observed
+            tags = ["observed" if s["observed"] else "radar indicated"]      # a spotter's report or the radar's own look (_assess)
             if s["observed"] and s["twind"] >= 50.0:
                 tags.append("PDS")
             return "TOR", tags
@@ -495,7 +552,7 @@ class WarningCenter:
         ux, uy = (s["vx"] / sp, s["vy"] / sp) if sp > 1.0 else (self.rm[0] / max(math.hypot(*self.rm), 1e-6),
                                                                 self.rm[1] / max(math.hypot(*self.rm), 1e-6))
         if kind == "TOR":
-            L = min(max(0.7 * max(sp, 8.0) * minutes * 60.0, TOR_LEN[0]), TOR_LEN[1])
+            L = min(max(sp * minutes * 60.0, TOR_LEN[0]), TOR_LEN[1])
         else:
             L = max(sp, 8.0) * minutes * 60.0 + 10000.0
         nx, ny = -uy, ux
@@ -543,6 +600,7 @@ class WarningCenter:
             need = [n for n in (self._carry_on(kind, s, tags, t, now) for s, tags in plans[kind]) if n is not None]
             for group in self._groups(kind, need):
                 self._issue_group(kind, group, t, now)
+        self._follow_up(t, now)
 
     def _carry_on(self, kind: str, s: dict, tags: list, t: float, now: float):
         """The storm's warning of this kind carried on (upgraded, extended or updated in place), or None when another
@@ -580,12 +638,9 @@ class WarningCenter:
             if kind == "TOR" and w["t1"] - t <= TOR_EXTEND_LEFT and self._rng.random() < TOR_EXTEND:
                 self._issue(kind, sorted(set(new_tags) | {"extended"}), s, t, now, replaces=w)
             elif self._rank_tags(kind, new_tags) > self._rank_tags(kind, w["tags"]):
-                # a higher tag (considerable, destructive, observed, PDS, emergency) is a new warning on
-                # the same polygon until the old one's end; the old one disappears
-                self._issue(kind, new_tags, s, t, now, replaces=w, poly=w["poly"], t1=w["t1"])
-            else:
-                w["hazard"] = self._hazard(kind, s, w["tags"])
-                self._observe(w, s)
+                # a higher tag (considerable, destructive, observed, PDS, emergency) goes out at once as a statement
+                self._statement(w, s, new_tags, t, now, [q for q in map(self._now.get, w["storms"])
+                                                         if q is not None and _inside(w["poly"], *self._anchor(kind, q))])
             return None
         if kind == "TOR" and self._emergency(self._polygon(kind, s), s):
             tags = tags + ["emergency"]
@@ -640,6 +695,66 @@ class WarningCenter:
         ends = list({id(w): w for g in group for w in g[2]}.values())
         self._issue(kind, tags, s, t, now, ends=ends, members=members)
 
+    # ------------------------------------------------------------ after it is issued
+    def _statement(self, w: dict, s: dict, tags: list, t: float, now: float, live=()) -> None:
+        """A severe weather statement on the warning: the same warning (its number, its end), its storm where it is now,
+        ``tags`` as they stand and its outline without what the storms ``live`` in it have passed.  The version it
+        had stays in w["past"], as it was."""
+        before = self.code(w)
+        w.setdefault("past", []).append(dict({k: v for k, v in w.items() if k != "past"}, wall1=now, active=False))
+        w.update(tags=list(tags), action="CON", tv=t, wallv=now, anchor=self._anchor(w["kind"], s))
+        poly = self._behind_cut(w, live or [s])
+        if poly is not None:
+            office = w.get("office_ci")
+            w["poly"] = poly
+            self._counties(w)
+            if office is not None:                # the office that issued it keeps it
+                w["office_ci"] = office
+        self._observe(w, s)                       # (the worst wind and hail it has been warned for: what its tags say)
+        w["hazard"] = self._hazard(w["kind"], dict(s, wind=w["gust"] / MS_MPH, hail=w["hail_in"]), tags)
+        if self.code(w) != before:
+            self.sim.engine.note("warning", f"{self.code(w)} #{w['id']} for storm {s['storm']} (was {before}; {w['hazard']})")
+
+    def _behind_cut(self, w: dict, live: list):
+        """The warning's outline less the ground its storms have passed (SHAPE's distance behind the rearmost), or None
+        when that is too little to redraw it for."""
+        P = np.asarray(w["poly"], dtype=float)
+        vx, vy = (float(np.mean([s[k] for s in live])) for k in ("vx", "vy"))
+        sp = math.hypot(vx, vy)
+        if sp < 2.0:
+            return None
+        ux, uy = vx / sp, vy / sp
+        at = [self._anchor(w["kind"], s) for s in live]
+        x, y = min(at, key=lambda p: p[0] * ux + p[1] * uy)
+        back = SHAPE[w["kind"]][3] * 1000.0
+        a = np.array([x - ux * back, y - uy * back])
+        C = _clip_right(P, a, a + np.array([-uy, ux]) * 1000.0)     # the line runs to the left of the motion: ahead is its right
+        if len(C) < 3 or not all(_inside(C, *p) for p in at):
+            return None
+        return C if TRIM_KEEP * _area(P) < _area(C) < TRIM_LEAST * _area(P) else None
+
+    def _follow_up(self, t: float, now: float) -> None:
+        """The automatic TORs and SVRs in force, as an office keeps them up: a statement every STATEMENT_EVERY, and
+        cancelled once none of the storms in it has called for it for CANCEL_AFTER."""
+        for w in self.items:
+            kind = w["kind"]
+            if not w["active"] or w.get("manual") or kind not in STATEMENT_EVERY:
+                continue
+            live = [s for s in (self._now.get(o) for o in w["storms"])
+                    if s is not None and _inside(w["poly"], *self._anchor(kind, s))]
+            due = [(s, p[1]) for s, p in ((s, self._product(s)) for s in live) if p is not None and RANK[p[0]] >= RANK[kind]]
+            if due:
+                w["due"] = t
+                if t - w.get("tv", w["t0"]) >= STATEMENT_EVERY[kind]:
+                    s, tags = max(due, key=lambda d: (d[0]["twind"], d[0]["wind"], d[0]["hail"]))
+                    if self._product(s)[0] != kind:
+                        tags = []
+                    self._statement(w, s, self._merged_tags(kind, w["tags"], tags, w["poly"], s), t, now, live)
+            elif t - w.get("due", w["t0"]) >= CANCEL_AFTER[kind]:
+                self._end(w, now)
+                why = "the storm has weakened" if live else "the storm has left it"
+                self.sim.engine.note("warning", f"{self.code(w)} #{w['id']} cancelled ({why})")
+
     # ------------------------------------------------------------ issuing
     @staticmethod
     def _observe(w: dict, s: dict) -> None:
@@ -649,6 +764,8 @@ class WarningCenter:
         w["motion"] = (float(s["vx"]), float(s["vy"]))
         w["gust"] = max(w.get("gust", 0), int(round(s["wind"] * MS_MPH / 5.0) * 5))
         w["hail_in"] = max(w.get("hail_in", 0.0), float(s["hail"]))
+        w["tor_possible"] = w["kind"] == "SVR" and s.get("vrot", 0.0) >= TOR_VROT_MESO      # turning, short of a tornado warning
+        w["radar"] = bool(s.get("radar")) or w.get("radar", False)      # the radar has confirmed the tornado
         rep = s.get("report")
         if rep:
             w["report"] = {k: rep[k] for k in ("who", "desc", "kind", "hail", "mph") if k in rep}
@@ -663,6 +780,23 @@ class WarningCenter:
         if got is None or got.proj is not proj:
             got = self._cmap = counties.CountyMap(proj)
         return got
+
+    def _counties(self, w: dict) -> None:
+        """The counties the warning covers and its office's."""
+        cm = self.county_map()
+        if cm is None:
+            return
+        try:
+            cov = cm.covered(w["poly"])
+            w["counties"] = [(int(c), p) for c, _share, p in cov]
+            at = cm.at(float(w["anchor"][0]), float(w["anchor"][1]))
+            w["office_ci"] = at if at is not None else (cov[0][0] if cov else None)
+        except Exception:                      # noqa: BLE001 -- a warning without county names, never none
+            pass
+
+    def next_etn(self, kind: str) -> int:
+        """The next event number of this kind of warning: tornado, severe and flash flood warnings each count their own."""
+        return 1 + max((w.get("etn", w["id"]) for w in self.items if w["kind"] == kind), default=0)
 
     def _places(self, proj):
         """(x, y, pop, names) of the towns of PLACE_POP or more, in proj's metres (cached per projection)."""
@@ -679,8 +813,8 @@ class WarningCenter:
             got = self._place_cache = (key, (np.asarray(x), np.asarray(y), pop, [c["name"] for c in cs]))
         return got[1]
 
-    def locate(self, x: float, y: float, proj) -> str:
-        """'6 miles southwest of Moore' or 'over Moore' (the nearest town of PLACE_POP), '' if none is within NEAR_PLACE.
+    def locate(self, x: float, y: float, proj, near: bool = False) -> str:
+        """'6 miles southwest of Moore', 'near Moore' (``near``: a warning's wording within 4 miles) or 'over Moore' (the nearest town of PLACE_POP), '' if none is within NEAR_PLACE.
         Also the storm reports placefile's (lsr.py)."""
         X, Y, _, names = self._places(proj)
         if not len(X):
@@ -692,11 +826,13 @@ class WarningCenter:
         mi = int(round(d[k] / 1000.0 * KM_MI))
         if mi < 2:
             return f"over {names[k]}"
+        if near and mi < 4:
+            return f"near {names[k]}"
         bearing = math.degrees(math.atan2(x - X[k], y - Y[k])) % 360.0
         return f"{mi} miles {POINTS[int((bearing + 22.5) // 45) % 8]} of {names[k]}"
 
     def _impacted(self, w: dict, proj, most: int = 8) -> list:
-        """The biggest towns inside the warning's polygon."""
+        """The biggest towns inside the warning's polygon: (name, x, y)."""
         X, Y, pop, names = self._places(proj)
         poly = np.asarray(w["poly"], dtype=float)
         if not len(X):
@@ -704,7 +840,7 @@ class WarningCenter:
         box = ((X >= poly[:, 0].min()) & (X <= poly[:, 0].max()) & (Y >= poly[:, 1].min()) & (Y <= poly[:, 1].max()))
         k = np.flatnonzero(box)
         k = k[_inside_many(poly, X[k], Y[k])]
-        return [names[i] for i in k[np.argsort(-pop[k])][:most]]
+        return [(names[i], float(X[i]), float(Y[i])) for i in k[np.argsort(-pop[k])][:most]]
 
     @staticmethod
     def _end(w: dict, now: float) -> None:
@@ -723,46 +859,36 @@ class WarningCenter:
             self._end(w, now)
 
     def _issue(self, kind: str, tags: list, s: dict, t: float, now: float, replaces: dict | None = None,
-               poly=None, t1: float | None = None, ends=(), members=None) -> None:
+               ends=(), members=None) -> None:
         """A new warning for ``s`` (and the rest of ``members``, a group sharing it).  ``replaces`` is ended once it
         goes out, and ``ends`` are released (ended unless another of their storms is still in them), only then; the
         new polygon is not kept off the ones that end."""
         members = members or [s]
         ids = [m["storm"] for m in members]
         anchor = self._anchor(kind, s)
-        same_poly = poly is not None                  # an upgrade on the old outline keeps all its storms
         ends = [w for w in ends if w is not replaces] + ([replaces] if replaces is not None else [])
         gone = [w for w in ends if w is replaces or not self._shared(w, ids)]
+        raw = self._polygon(kind, s, members)
+        poly = self._apart(kind, raw, [self._anchor(kind, m) for m in members], gone)
         if poly is None:
-            raw = self._polygon(kind, s, members)
-            poly = self._apart(kind, raw, [self._anchor(kind, m) for m in members], gone)
-            if poly is None:
-                if kind != "TOR":             # the storm is inside another warning's outline already: that covers it
-                    return
-                poly = raw                    # a tornado is never left unwarned for the sake of an overlap
-            elif (kind != "TOR" and _area(poly) < max(MIN_AREA, MIN_KEEP * _area(raw))
-                  and self._beside(kind, [self._anchor(kind, m) for m in members], gone)):
-                return                        # at the edge of a warning of its kind that covers its path
+            if kind != "TOR":                 # the storm is inside another warning's outline already: that covers it
+                return
+            poly = raw                        # a tornado is never left unwarned for the sake of an overlap
+        elif (kind != "TOR" and _area(poly) < max(MIN_AREA, MIN_KEEP * _area(raw))
+              and self._beside(kind, [self._anchor(kind, m) for m in members], gone)):
+            return                            # at the edge of a warning of its kind that covers its path
         for old in ends:
             if any(old is g for g in gone):
                 self._end(old, now)
             else:
                 old["storms"] = [o for o in old["storms"] if o not in ids]
-        t1 = t + SHAPE[kind][0] * 60.0 if t1 is None else t1
-        storms = list(dict.fromkeys(ids + (replaces["storms"] if replaces is not None and same_poly else [])))
-        w = dict(id=self._next, kind=kind, tags=list(tags), storm=s["storm"], storms=storms, t0=t, t1=t1, wall0=now,
+        t1 = t + SHAPE[kind][0] * 60.0
+        storms = list(dict.fromkeys(ids))
+        w = dict(id=self._next, etn=self.next_etn(kind), kind=kind, tags=list(tags), storm=s["storm"], storms=storms, t0=t, t1=t1, wall0=now,
                  wall1=None, active=True, poly=poly, anchor=anchor, hazard=self._hazard(kind, s, tags),
                  replaces=replaces["id"] if replaces is not None else None)
         self._observe(w, s)
-        cm = self.county_map()
-        if cm is not None:                    # its counties and its office, once: the polygon stays as issued
-            try:
-                cov = cm.covered(poly)
-                w["counties"] = [(int(c), p) for c, _share, p in cov]
-                at = cm.at(float(anchor[0]), float(anchor[1]))
-                w["office_ci"] = at if at is not None else (cov[0][0] if cov else None)
-            except Exception:                  # noqa: BLE001 -- a warning without county names, never none
-                pass
+        self._counties(w)
         self.items.append(w)
         self._next += 1
         how = ""
@@ -796,19 +922,11 @@ class WarningCenter:
                      tornado=False, dbz=50.0)
         anchor = (float(s["tx"]), float(s["ty"])) if kind == "TOR" and (inside or storm is not None) else (float(c[0]), float(c[1]))
         tags = [x for x in tags if x]
-        w = dict(id=self._next, kind=kind, tags=list(tags), storm=s["storm"], storms=[], t0=t, t1=t + float(minutes) * 60.0, wall0=now, wall1=None,
+        w = dict(id=self._next, etn=self.next_etn(kind), kind=kind, tags=list(tags), storm=s["storm"], storms=[], t0=t, t1=t + float(minutes) * 60.0, wall0=now, wall1=None,
                  active=True, poly=poly, anchor=anchor, hazard=self._hazard(kind, s, tags) if kind != "FFW" else "Flash flooding",
                  manual=True)
         self._observe(w, s)
-        cm = self.county_map()
-        if cm is not None:
-            try:
-                cov = cm.covered(poly)
-                w["counties"] = [(int(cc), p) for cc, _share, p in cov]
-                at = cm.at(float(anchor[0]), float(anchor[1]))
-                w["office_ci"] = at if at is not None else (cov[0][0] if cov else None)
-            except Exception:                           # noqa: BLE001 -- a warning without county names, never none
-                pass
+        self._counties(w)
         self.items.append(w)
         self._next += 1
         self.sim.engine.note("warning", f"{self.code(w)} #{w['id']} issued by hand ({w['hazard']})")
@@ -916,7 +1034,7 @@ class WarningCenter:
         if rep and "observed" in w["tags"]:
             who = REPORTERS.get(rep.get("who"), rep.get("who", "Weather spotters"))
             if w["kind"] == "TOR":
-                return f"{who} confirmed tornado"
+                return f"Radar and {who[0].lower() + who[1:]} confirmed tornado" if w.get("radar") else f"{who} confirmed tornado"
             if rep.get("kind") == "hail" and rep.get("hail"):
                 return f"{who} reported {hail_name(float(rep['hail']))} hail"
             if rep.get("kind") == "wind" and rep.get("mph"):
@@ -932,10 +1050,12 @@ class WarningCenter:
         LAT...LON polygon, TIME...MOT...LOC and the threat tags."""
         from . import counties as cty
         code, kind = self.code(w), w["kind"]
+        new = w.get("action") != "CON"                # else a severe weather statement on it (_statement)
+        tv = w["t0"] if new else w["tv"]              # when this version went out
         utc = lambda t: dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(seconds=float(start_epoch + t))
         ci = w.get("office_ci")
         wfo, city, st = cty.office(ci) if cty.available() else (None, "", "")
-        t0, t1 = utc(w["t0"]), utc(w["t1"])
+        t0, t1 = utc(tv), utc(w["t1"])
         l0, zone = cty.local(ci, t0) if cty.available() else (t0, "UTC")
         l1, zone1 = cty.local(ci, t1) if cty.available() else (t1, "UTC")
         clock = lambda l: f"{l.hour % 12 or 12}{l.minute:02d} {'AM' if l.hour < 12 else 'PM'}"
@@ -946,50 +1066,54 @@ class WarningCenter:
         if cov:
             lines.append(cty.ugc([c for c, _ in cov], t1))
         if kind != "SPS":
-            lines.append(f"/O.NEW.{cty.icao(wfo)}.{'TO' if kind == 'TOR' else 'SV'}.W.{int(w['id']) % 10000:04d}."
-                         f"{t0:%y%m%dT%H%MZ}-{t1:%y%m%dT%H%MZ}/")
-            lines += ["", "BULLETIN - EAS ACTIVATION REQUESTED" if code in ("TOR", "TORR", "TORP", "TORE", "SVRD")
+            lines.append(f"/O.{'NEW' if new else 'CON'}.{cty.icao(wfo)}.{'TO' if kind == 'TOR' else 'SV'}.W."
+                         f"{int(w.get('etn', w['id'])) % 10000:04d}.{t0 if new else '000000T0000Z':{'%y%m%dT%H%MZ' if new else ''}}-{t1:%y%m%dT%H%MZ}/")
+            lines += [""] if not new else ["", "BULLETIN - EAS ACTIVATION REQUESTED" if code in ("TOR", "TORR", "TORP", "TORE", "SVRD")
                       else "BULLETIN - IMMEDIATE BROADCAST REQUESTED"]
         name = NAMES[kind]
-        lines += [name, office, issued, ""]
-        where = self.locate(*(w.get("at") or w["anchor"]), proj)
+        lines += [name if new else "Severe Weather Statement", office, issued, ""]
+        where = self.locate(*(w.get("at") or w["anchor"]), proj, near=True)
         vx, vy = w.get("motion", (0.0, 0.0))
         sp = math.hypot(vx, vy)
         to_deg = math.degrees(math.atan2(vx, vy)) % 360.0
         moving = (f"moving {POINTS[int((to_deg + 22.5) // 45) % 8]} at {int(round(sp * MS_MPH / 5.0) * 5)} mph"
                   if sp * MS_MPH >= 3.0 else "nearly stationary")
         at = f"At {clock(l0)} {zone}, {WHO[code if code in WHO else kind]}{' ' + where if where else ''}, {moving}."
-        towns = self._impacted(w, proj)
+        found = self._impacted(w, proj)
+        towns = [n for n, _x, _y in found]
+        # when it gets where: the path-cast
+        due = arrivals(self._impacted(w, proj, 40), *(w.get("at") or w["anchor"]), vx, vy, (w["t1"] - tv) / 60.0)[:6] if kind != "SPS" else []
         areas = [cty.county_line(c, p) for c, p in cov]
         hazard = w["hazard"][0].upper() + w["hazard"][1:]
         if kind == "SPS":
-            # "portions of northern McClain, northwestern Cleveland and southern Oklahoma Counties", the most covered first
-            heads = [(p.lower() + " " if p else "") + cty.county_line(c).split(" in ")[0] for c, p in cov]
-            kinds = {h.rsplit(" ", 1)[-1] for h in heads}
-            plural = {"County": "Counties", "Parish": "Parishes", "Borough": "Boroughs"}
-            if len(heads) > 1 and len(kinds) == 1 and kinds <= set(plural):
-                k = kinds.pop()
-                heads = [h[:-len(k) - 1] for h in heads]
-                what = ", ".join(heads[:-1]) + " and " + heads[-1] + " " + plural[k]
-            else:
-                what = (", ".join(heads[:-1]) + " and " + heads[-1]) if len(heads) > 1 else heads[0] if heads else "the area"
-            lines += [f"...A strong thunderstorm will impact portions of {what} through {clock(l1)} {zone1}...", "",
+            lines += [f"...A strong thunderstorm will impact portions of {_county_list(cov) or 'the area'} through {clock(l1)} {zone1}...", "",
                       at, "", f"HAZARD...{hazard}.", "", f"SOURCE...{self._source(w)}.", "", f"IMPACT...{self._impact(w).rstrip('.')}.", ""]
             if towns:
                 lines += ["Locations impacted include...", _and_list(towns) + ".", ""]
         else:
-            lines += [f"The National Weather Service in {city or 'your area'} has issued a", "", f"* {name} for...",
-                      *[f"  {a}..." for a in (areas or ["The warned area"])], "", f"* Until {clock(l1)} {zone1}.", "",
-                      f"* {at}", ""]
+            dot, pad = ("* ", "  ") if new else ("", "")
+            if new:
+                lines += [f"The National Weather Service in {city or 'your area'} has issued a", "", f"* {name} for...",
+                          *[f"  {a}..." for a in (areas or ["The warned area"])], "", f"* Until {clock(l1)} {zone1}.", ""]
+            else:
+                lines += [f"...A {name} remains in effect until {clock(l1)} {zone1} for {_county_list(cov) or 'the warned area'}...".upper(), ""]
+            lines += [f"{dot}{at}", ""]
             if code == "TORE":
-                lines += [f"  TORNADO EMERGENCY for {towns[0] if towns else 'the warned area'}. This is a PARTICULARLY "
+                lines += [f"{pad}TORNADO EMERGENCY for {towns[0] if towns else 'the warned area'}. This is a PARTICULARLY "
                           "DANGEROUS SITUATION. TAKE COVER NOW!", ""]
             elif code == "TORP":
-                lines += ["  This is a PARTICULARLY DANGEROUS SITUATION. TAKE COVER NOW!", ""]
-            lines += [f"  HAZARD...{hazard}.", "", f"  SOURCE...{self._source(w)}.", "", f"  IMPACT...{self._impact(w).rstrip('.')}.", ""]
+                lines += [pad + "This is a PARTICULARLY DANGEROUS SITUATION. TAKE COVER NOW!", ""]
+            lines += [f"{pad}HAZARD...{hazard}.", "", f"{pad}SOURCE...{self._source(w)}.", "", f"{pad}IMPACT...{self._impact(w).rstrip('.')}.", ""]
+            if due:
+                what = ("This severe thunderstorm" if kind == "SVR" else "This dangerous storm") if code in ("SVR", "SVRC", "TOR", "SVRD") else "This tornado"
+                lines += [f"{dot}{what} will be near...", *[f"{pad}  {n} around {clock(cty.local(ci, utc(tv + round(m / 5.0) * 300.0))[0] if cty.available() else utc(tv + m * 60.0))} {zone}."
+                                                               for n, _x, _y, m in due], ""]
+                towns = [n for n in towns if n not in {d[0] for d in due}]
             if towns:
-                lines += ["* Locations impacted include...", "  " + _and_list(towns) + ".", ""]
-        lines += ["PRECAUTIONARY/PREPAREDNESS ACTIONS...", "", ACTIONS[code], "", "&&", ""]
+                lines += [f"{dot}Locations impacted include..." if not due else pad + ("Other locations impacted by this tornadic thunderstorm include..." if kind == "TOR"
+                          else "Other locations in the path of this severe thunderstorm include..."), pad + _and_list(towns) + ".", ""]
+        possible = kind == "SVR" and w.get("tor_possible")
+        lines += ["PRECAUTIONARY/PREPAREDNESS ACTIONS...", "", *([TOR_POSSIBLE, ""] if possible else []), ACTIONS[code], "", "&&", ""]
         poly = np.asarray(w["poly"], dtype=float)
         la, lo = (np.ravel(v) for v in proj.inv(poly[:, 0], poly[:, 1]))
         pairs = [f"{int(round(a * 100)):04d} {int(round(abs(b) * 100))}" for a, b in zip(la, lo)]
@@ -1006,6 +1130,8 @@ class WarningCenter:
                 lines += ["TORNADO DAMAGE THREAT..." + ("CATASTROPHIC" if code == "TORE" else "CONSIDERABLE")]
             lines += [f"MAX HAIL SIZE...{hail:.2f} IN" if hail >= 0.75 else "MAX HAIL SIZE...<.75 IN"]
         elif kind == "SVR":
+            if possible:
+                lines += ["TORNADO...POSSIBLE"]
             if code != "SVR":
                 lines += ["THUNDERSTORM DAMAGE THREAT..." + ("DESTRUCTIVE" if code == "SVRD" else "CONSIDERABLE")]
             lines += [f"HAIL THREAT...{'OBSERVED' if rep == 'hail' else 'RADAR INDICATED'}",
@@ -1045,7 +1171,8 @@ class WarningCenter:
                  "Title: OARHT warnings", f"RefreshSeconds: {int(refresh)}", "Threshold: 999"]
         for w in sorted(tuple(self.items), key=lambda w: RANK.get(w.get("kind"), -1)):
             try:
-                lines += self._placefile_warning(w, proj, start_epoch, sim_t, speed, now, palette)
+                for v in (*w.get("past", ()), w):             # each version while it was the one in force
+                    lines += self._placefile_warning(v, proj, start_epoch, sim_t, speed, now, palette)
             except (ValueError, OverflowError, TypeError, KeyError, IndexError):
                 # A bad historical entry must not turn the whole feed into a parser error/HTTP 500.
                 lines.append(f"; Skipped invalid warning #{w.get('id', '?')}")
@@ -1065,7 +1192,7 @@ class WarningCenter:
         end = now + max(w["t1"] - sim_t, 0.0) / rate + 5.0 if w["active"] else w["wall1"] or now
         # Fast upgrades can start and end in one wall-clock second. GR placefiles have
         # second-resolution times: round outward and always emit a nonempty interval.
-        begin = math.floor(w["wall0"])
+        begin = math.floor(w.get("wallv", w["wall0"]))
         end = max(begin + 1, math.ceil(end))
         timerange = f"TimeRange: {iso(begin)} {iso(end)}"
         code = self.code(w)

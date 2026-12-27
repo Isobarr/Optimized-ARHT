@@ -229,6 +229,7 @@ test('warning colors come from the saved choices', () => {
     TORP: [160, 32, 240], TORE: [255, 255, 255]}});
   assert.equal(v.S.warnColors.TOR, '#00ff80');
   assert.equal(v.S.warnColors.SPS, '#010203');
+  v.get('showTOR').checked = true;
   const strokes = [];
   const g = {save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, fillText() {},
     stroke() { strokes.push(this.strokeStyle); }};
@@ -238,6 +239,30 @@ test('warning colors come from the saved choices', () => {
     {active: true, kind: 'TOR', code: 'TORE', poly: [[0, 0], [1, 0], [1, 1]]},
     {active: true, kind: 'TOR', code: 'TOR', poly: [[0, 0], [1, 0], [1, 1]]}]);
   assert.deepEqual(strokes, ['#000', '#ff00ff', '#000', '#a020f0', '#000', '#ffffff', '#000', '#00ff80']);
+});
+
+test('each overlay switch hides its own kind of warning, watch and discussion', () => {
+  const v = viewer(), m = {toScreen: (x, y) => [x, y], W: 100, H: 100}, poly = [[0, 0], [1, 0], [1, 1]];
+  let strokes, texts, widths, alphas;
+  const g = {save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, setLineDash() {}, fillRect() {},
+    measureText: () => ({width: 1}), fillText: t => texts.push(t), stroke() { strokes.push(this.strokeStyle); widths.push(this.lineWidth); },
+    fill() { alphas.push(this.globalAlpha); }};
+  const draw = on => {
+    strokes = []; texts = []; widths = []; alphas = [];
+    for (const id of ['showTOR', 'showSVR', 'showWatch', 'showMcd', 'showProdLabels']) v.get(id).checked = on.includes(id);
+    v.context.drawWarnings(g, m, [{active: true, kind: 'TOR', code: 'TOR', poly}, {active: true, kind: 'SVR', code: 'SVR', poly}]);
+    const n = strokes.length;
+    v.context.drawProducts(g, m, {mcds: [{active: true, id: 1, kind: 'TOR', poly}], watches: [{active: true, id: 2, short: 'TOR WATCH', kind: 'TOR', poly, rings: []}]});
+    return [n, strokes.length - n];
+  };
+  for (const [id, value] of [['prodFill', '0.3'], ['prodThick', '2']]) { v.get(id).options = [{value}]; v.get(id).value = value; }
+  assert.deepEqual(draw(['showTOR', 'showSVR', 'showWatch', 'showMcd', 'showProdLabels']), [4, 2]);
+  assert.deepEqual(texts, ['MD 0001', 'TOR WATCH 2']);
+  assert.deepEqual(draw(['showSVR', 'showWatch']), [2, 1]);
+  assert.deepEqual([texts, widths.at(-1), alphas], [[], 4, [0.3]], 'no label, the outline and fill as set');
+  assert.deepEqual(draw(['showMcd', 'showProdLabels']), [0, 1]);
+  assert.deepEqual(texts, ['MD 0001']);
+  assert.deepEqual(draw([]), [0, 0]);
 });
 
 function mapView(webgl2) {

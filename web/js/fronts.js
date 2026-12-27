@@ -44,7 +44,6 @@ const Fronts = (() => {
     $('toolFront').onclick = () => setTool('front');
     $('bApply').onclick = applyEdit;
     $('bCancel').onclick = endEdit;
-    $('showAirmass').onchange = () => map.redraw();
     $('frontList').addEventListener('click', onListClick);
     $('lowAuto').onchange = () => setLow({ auto: $('lowAuto').checked });
     $('lowSpeed').onchange = () => setLow({ speed: Math.max(0, parseFloat($('lowSpeed').value) || 0) });
@@ -375,8 +374,9 @@ const Fronts = (() => {
         g.drawImage(shade.canvas, a, b, c - a, d - b);
       }
     }
-    for (const b of bs) drawBoundary(g, m, b, t);
-    for (const L of lowsNow()) if (L.front) drawLow(g, m, (L.x + L.vx * t) / 1000, (L.y + L.vy * t) / 1000);
+    const on = shown('showFronts') || S.tool === 'front';
+    for (const b of on ? bs : []) drawBoundary(g, m, b, t);
+    for (const L of on ? lowsNow() : []) if (L.front) drawLow(g, m, (L.x + L.vx * t) / 1000, (L.y + L.vy * t) / 1000);
     if (draft) drawDraft(g, m);
     else if (hoverPt && hoverPt.snapped && S.tool === 'front') drawSnap(g, m);
   }

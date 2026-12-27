@@ -169,7 +169,7 @@ def picture(run_dir: Path, site: str, product: str, view: str, size=(900, 900)) 
             cx, cy, w = p[1] / 1000.0, p[2] / 1000.0, 60.0
     else:
         w = 2.0 * float(view)
-    frames = loops.make(run_dir, site, product, 0.5, names[-1], names[-1], {"cx": cx, "cy": cy, "w": w},
+    frames = loops.make(run_dir, site, [(product, None)], 0.5, names[-1], names[-1], {"cx": cx, "cy": cy, "w": w},
                         size=size, frames_only=True)
     buf = io.BytesIO()
     frames[0].save(buf, format="PNG", optimize=True)

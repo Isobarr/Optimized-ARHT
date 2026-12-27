@@ -6,3 +6,5 @@ gpuwm==2.9.2
 ziglang==0.16.0
 # Reads NOAA's HRRR model data (GRIB2) for the Weather tab's HRRR source; its decoder library is bundled.
 eccodes==2.50.0
+# The loop maker's MP4s, on a PC without its own ffmpeg (the wheel brings one).
+imageio-ffmpeg==0.8.2

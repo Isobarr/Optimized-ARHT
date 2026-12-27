@@ -462,8 +462,9 @@ def retime(data: bytes, end_ms: int) -> bytes:
 
 
 # ------------------------------------------------------------------ reader
-def read_volume(data: bytes) -> dict:
-    """Decode a message-31 Archive II volume (enough to verify exports)."""
+def read_volume(data: bytes, top: float = 99.0, moments=None) -> dict:
+    """Decode a message-31 Archive II volume (enough to verify exports).  ``top``, ``moments``: leave out the sweeps
+    above that elevation (deg) and the other moments (the loop maker reads many volumes for one tilt)."""
     hdr = data[:24]
     if not hdr.startswith(b"AR2V"):
         raise ValueError("not an Archive II file")
@@ -474,10 +475,12 @@ def read_volume(data: bytes) -> dict:
         (n,) = struct.unpack(">i", data[pos:pos + 4])
         pos += 4
         size = abs(n)
-        raw.append(bz2.decompress(data[pos:pos + size]))
+        raw.append(data[pos:pos + size])
         pos += size
         if n < 0:
             break
+    with ThreadPoolExecutor(4) as pool:                                      # bz2 lets go of the interpreter lock
+        raw = list(pool.map(bz2.decompress, raw))
     meta = raw[0]
     msgs = {}
     for k in range(len(meta) // SEG):
@@ -503,6 +506,9 @@ def read_volume(data: bytes) -> dict:
             az = struct.unpack(">f", rec[d + 12:d + 16])[0]
             elnum = rec[d + 22]
             elev = struct.unpack(">f", rec[d + 24:d + 28])[0]
+            if elev > top:
+                p += 12 + 2 * size_hw
+                continue
             nblk = struct.unpack(">H", rec[d + 30:d + 32])[0]
             ptrs = struct.unpack(">" + "I" * nblk, rec[d + 32:d + 32 + 4 * nblk])
             sw = sweeps.setdefault(elnum, {"elev": elev, "az": [], "moments": {}})
@@ -516,13 +522,15 @@ def read_volume(data: bytes) -> dict:
                         lat, lon = struct.unpack(">ff", rec[d + ptr + 8:d + ptr + 16])
                         sw["site"] = (lat, lon)
                     continue
+                mname = name[1:].decode().strip()
+                if moments is not None and mname not in moments:
+                    continue
                 ng, first, gate = struct.unpack(">HHH", rec[d + ptr + 8:d + ptr + 14])
                 bits = rec[d + ptr + 19]
                 scale, offset = struct.unpack(">ff", rec[d + ptr + 20:d + ptr + 28])
                 nb = ng * bits // 8
                 g = np.frombuffer(rec[d + ptr + 28:d + ptr + 28 + nb], dtype=">u2" if bits == 16 else np.uint8)
                 vals = np.where(g >= 2, (g.astype(np.float32) - offset) / scale, np.nan)
-                mname = name[1:].decode().strip()
                 sw["moments"].setdefault(mname, []).append(vals)
                 sw.setdefault("gates", {})[mname] = (first, gate)        # first gate and spacing (m)
             p += 12 + 2 * size_hw

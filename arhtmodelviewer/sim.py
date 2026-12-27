@@ -1949,7 +1949,6 @@ class Simulation:
                         if (due or need_frame) and eng.patches and not (self._cheap() and not self.radars):
                             if eng.t - fields_time >= RADAR_FIELDS_EVERY or need_frame or set(fields_cache) != live:
                                 self.env.radar_xy = [(r.x, r.y) for r in self.radars]     # fine lines: close in only
-                                self.env.radar_clean = any(r.kind == "dow" for r in self.radars)   # DOWs: no debris
                                 # the storms' echo as the model makes it: no hook joining or edge sharpening
                                 fields_cache = None          # the old fields go first: never two sets on the GPU
                                 fields_cache = rd.build_fields(eng.patches, self.env, self.tornadoes,
@@ -2788,10 +2787,10 @@ class Simulation:
                 start_ms = self.start_ms + int(round((r.vol_start + offs[r.next_cut]) * 1000))
                 if r.noise:      # the same sweep scatters the same way every time (map, polling, Level II)
                     rd.add_noise(r, cut, data, (zlib.crc32(r.icao.encode()) ^ start_ms) & 0x7FFFFFFF)
-                # RadarPainter's clutter / clear-air layer, drifting with the 0-1 km wind
+                # the echo around the radar without storms: insects, ground clutter (this run's own pattern)
                 rd.add_contamination(r, cut, data, (start_ms - self.start_ms) / 1000.0, self._low_wind(),
                                      when=level2.utc(start_ms),
-                                     towns=self._radar_towns(r))
+                                     towns=self._radar_towns(r), run=int(self.settings["seed"]))
                 rd.add_terrain_clutter(r, cut, data, (start_ms - self.start_ms) / 1000.0)    # the hills it meets
                 rd.range_fold(r, cut, data)             # distant echoes overlaying a Doppler cut: RF
                 enc = rd.encode(r, cut, data)
@@ -2887,7 +2886,8 @@ class Simulation:
 
     def _sample_tornadoes(self, r, cut, data) -> None:
         """The radar's view of each confirmed tornado on its lowest tilt: Vrot from the strongest inbound and
-        outbound within 2.5 km (Doppler cuts), the lowest CC within 1.5 km where there is echo (> 20 dBZ)."""
+        outbound within 2.5 km (Doppler cuts), the lowest CC within 1.5 km where there is echo (> 20 dBZ).  Either
+        can confirm it for the warnings (Tornado.radar_confirmed)."""
         import cupy as cp
         tors = [c for c in self.tornadoes.items if c.found and c.seen >= rd.TORNADO_CONFIRM]
         if not tors:
@@ -2908,7 +2908,7 @@ class Simulation:
             for name, reach in (("VEL", 2500.0), ("RHO", 1500.0)):
                 if name == "VEL" and cut.kind not in ("dop", "both"):
                     continue
-                if name == "RHO" and cut.kind not in ("surv", "both"):
+                if name == "RHO" and (cut.kind not in ("surv", "both") or r.kind == "dow"):    # (a DOW sees no debris)
                     continue
                 ng_m = min(ng, cut.n_dop if name == "VEL" else rd.DOP_NGATES)
                 dg = int(reach / cut.gate) + 1
@@ -2923,12 +2923,32 @@ class Simulation:
                     v = vals[has]
                     if v.size >= 4:
                         out["vrot"] = float(0.5 * (np.percentile(v, 98) - np.percentile(v, 2)))
+                        if out["vrot"] >= rd.STRONG_ROT:
+                            c.rot_t = self.engine.t
                 else:
                     ref = cp.asnumpy(data["REF"][rays, g_lo:g_hi])
+                    if "_clutter" in data:                       # ground clutter has a low CC too: not debris
+                        has &= ~cp.asnumpy(data["_clutter"][rays, g_lo:g_hi])
                     v = vals[has & (ref > 20.0)]
                     if v.size >= 4:
                         out["cc"] = float(np.percentile(v, 5))
+                        if out["cc"] < rd.TDS_CC:
+                            c.tds_t = self.engine.t
             out["t"] = self.engine.t
+
+    def rotation_icons(self) -> list:
+        """The cyclonic rotations for the map's TVS icons (app.js tvsIcon), typed as GR2Analyst's GR-MDA types its own:
+        ``tds`` a tornado with a debris signature on the radar, ``low`` rotation at the lowest tilts, ``aloft`` only above."""
+        from .rotation import MIN_VROT
+        out = []
+        for r in self.rotations.to_json():
+            if r["cyc"] < 0:
+                continue
+            cc = self._tor_radar.get(r["tor"], {}).get("cc")
+            r["type"] = ("tds" if cc is not None and cc < rd.TDS_CC
+                         else "low" if r["tor"] is not None or r["vrot_kt"] >= round(MIN_VROT * 1.943844) else "aloft")
+            out.append(r)
+        return out
 
     def tornado_tracks(self) -> list:
         """The run's tornado tracks for the map: each one's points smoothed (a 5-point running mean of the
@@ -3368,5 +3388,7 @@ class Simulation:
             d.update(self.outlook.to_json())                           # watches and mesoscale discussions
             d.update(self.warngen.to_json())                           # WarnGen's flood watches and outlooks
             d["storm_reports"] = self.reports.storm_json()
+            d["hail_icons"] = self.warnings.hail_json()
+            d["tvs_icons"] = self.rotation_icons()
             d["metars_version"] = self.metars.version
         return d

@@ -127,7 +127,7 @@ class WarningTests(unittest.TestCase):
         for part in ('/O.NEW.KOUN.TO.W.0001.', 'BULLETIN - EAS ACTIVATION REQUESTED', 'National Weather Service Norman OK',
                      ' PM CDT Wed May 20 2026', 'The National Weather Service in Norman has issued a',
                      'Cleveland County in central Oklahoma...', ' 5 miles southwest of Moore, moving northeast at 30 mph.',
-                     WHO['TORP'], 'HAZARD...Damaging tornado and golf ball size hail.', 'Locations impacted include...',
+                     WHO['TORP'], 'HAZARD...Damaging tornado and golf ball size hail.', 'This tornado will be near...', 'Moore around 310 PM CDT.',
                      'PRECAUTIONARY/PREPAREDNESS ACTIONS...', ACTIONS['TORP'], 'LAT...LON ', 'TIME...MOT...LOC ',
                      'TORNADO...OBSERVED', 'TORNADO DAMAGE THREAT...CONSIDERABLE', 'MAX HAIL SIZE...1.75 IN', '$$'):
             self.assertIn(part, text)
@@ -288,6 +288,62 @@ class TornadoWarningIssueTests(unittest.TestCase):
         self.step(c, 600., s)
         self.assertTrue(any(w['active'] and w['kind'] == 'TOR' and w['storm'] == 1 for w in c.items))
 
+    def test_an_upgrade_is_a_statement_on_the_same_warning(self):
+        proj = geo.Lambert(35.2, -97.6)
+        c = warning_center(); c.sim.proj = proj
+        unseen = dict(self.tor(1, 0., 0.), observed=False)
+        self.step(c, 600., unseen)
+        w = c.items[-1]; end = w['t1']
+        self.assertEqual((c.code(w), w['etn']), ('TOR', 1))
+        self.step(c, 660., dict(self.tor(1, 600., 300.), radar=True))
+        self.assertEqual(len(c.items), 1, 'the same warning, not a second one')
+        self.assertEqual((c.code(w), w['t1'], len(w['past'])), ('TORR', end, 1))
+        text = c._text(w, proj, 1779300000.)
+        for part in ('Severe Weather Statement', '/O.CON.', '.TO.W.0001.000000T0000Z-', 'A TORNADO WARNING REMAINS IN EFFECT UNTIL',
+                     WHO['TORR'], 'SOURCE...Radar confirmed tornado.', 'TORNADO...OBSERVED'):
+            self.assertIn(part, text)
+        first = c._text(w['past'][0], proj, 1779300000.)
+        self.assertIn('/O.NEW.', first); self.assertIn('Radar indicated rotation', first)
+        c.sim.engine.t = 700.
+        feed = c.placefile(proj, 1779300000., 80.)
+        self.assertEqual(feed.count('TimeRange:'), 2, 'each version while it was in force')
+
+    def test_statements_cut_the_polygon_back_behind_the_storm(self):
+        from arhtmodelviewer.warnings_auto import _area
+        c = warning_center()
+        s = dict(self.tor(1, 0., 0.), observed=False)
+        self.step(c, 600., s)
+        w = c.items[-1]; whole = np.asarray(w['poly']); t = 600.
+        while t < 1800.:
+            t += 60.
+            self.step(c, t, dict(s, x=10. * (t - 600.), tx=10. * (t - 600.), cx=10. * (t - 600.), y=5. * (t - 600.), ty=5. * (t - 600.), cy=5. * (t - 600.)))
+        self.assertEqual((len(c.items), len(w['past'])), (1, 2))
+        self.assertLess(_area(w['poly']), 0.85 * _area(whole))
+        self.assertFalse(_inside(w['poly'], 0., 0.)); self.assertTrue(_inside(whole, 0., 0.))
+        self.assertTrue(_inside(w['poly'], 12000., 6000.))
+
+    def test_a_warning_is_cancelled_once_its_storm_weakens_or_is_gone(self):
+        from arhtmodelviewer.warnings_auto import CANCEL_AFTER
+        weak = dict(storm(20., 0.), vrot=0., w=5.)
+        for after in ([weak], []):
+            c = warning_center()
+            self.step(c, 600., self.tor(1, 0., 0.))
+            w = c.items[-1]
+            self.step(c, 600. + CANCEL_AFTER['TOR'] - 60., *after)
+            self.assertTrue(w['active'], 'one weak look does not end it')
+            self.step(c, 600. + CANCEL_AFTER['TOR'], *after)
+            self.assertFalse(w['active'])
+
+    def test_each_kind_counts_its_own_event_numbers_and_the_text_says_when_it_gets_where(self):
+        from arhtmodelviewer.warnings_auto import arrivals
+        c = warning_center()
+        c._issue('SVR', [], storm(70., 1.), 600., 1700000000.)
+        c._issue('TOR', [], self.tor(1, 0., 0.), 600., 1700000000.)
+        c._issue('TOR', [], self.tor(2, 90000., 0.), 600., 1700000000.)
+        self.assertEqual([(w['kind'], w['etn']) for w in c.items], [('SVR', 1), ('TOR', 1), ('TOR', 2)])
+        got = arrivals([('Behind', -9000., 0.), ('Far side', 12000., 20000.), ('Later', 24000., 1000.), ('Soon', 6000., -500.)], 0., 0., 10., 0., 45.)
+        self.assertEqual([(n, m) for n, _x, _y, m in got], [('Soon', 10.), ('Later', 40.)])
+
     def test_a_warning_that_cannot_go_out_leaves_the_storms_lower_one_alone(self):
         c = warning_center()
         weak = dict(storm(45., .5), storm=1, vrot=0., cx=0., cy=10000., x=0., y=10000.)
@@ -355,6 +411,15 @@ class WarningColorTests(unittest.TestCase):
         self.assertGreater(c._rank_tags('SVR', ['observed']), c._rank_tags('SVR', []))   # observed: a new warning
         c._issue(kind, tags, hail, 7200., 1700000000.)
         self.assertEqual(c._source(c.items[-1]), 'Trained weather spotters reported golf ball size hail')
+
+    def test_the_radar_alone_confirms_a_tornado(self):
+        c = warning_center()
+        seen = dict(storm(70., 1., 55.), radar=True)
+        self.assertEqual(c._product(seen), ('TOR', ['observed', 'PDS']))
+        c._issue('TOR', ['observed', 'PDS'], seen, 7200., 1700000000.)
+        self.assertEqual(c._source(c.items[-1]), 'Radar confirmed tornado')
+        c._observe(c.items[-1], dict(seen, radar=False, report={'who': 'Storm chaser', 'desc': 'cone tornado', 'kind': 'tornado'}))
+        self.assertEqual(c._source(c.items[-1]), 'Radar and storm chasers confirmed tornado')
 
     def test_observed_pds_and_emergency_tornadoes_each_take_their_own_colour(self):
         self.wa.set_colors({'TORR': '#010101', 'TORP': '#020202', 'TORE': '#030303'})

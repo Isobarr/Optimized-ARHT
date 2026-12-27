@@ -18,6 +18,8 @@ Map and ground data in data/ (each folder's SOURCES.md has the details and downl
 - MODIS land use (WRF's WPS_GEOG modis_landuse_20class_30s, NCAR / UCAR; NASA MODIS data, free of restrictions).
 - Iowa Environmental Mesonet station list (Iowa State University).
 
+Icons in data/icons/: GR2Analyst-format storm report and hail icon sheets, customized and supplied by the repository's owner.
+
 Map tiles fetched while running (not included; attribution is drawn on the map):
 
 - OpenStreetMap tiles, (c) OpenStreetMap contributors (ODbL), tile.openstreetmap.org under its tile usage policy.

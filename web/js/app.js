@@ -2,6 +2,7 @@
 // OARHT front end: setup, run control, map products, radars, replay.
 
 const $ = id => document.getElementById(id);
+const shown = id => $(id).checked;      // an overlay's switch (Settings → Overlays)
 const api = async (path, body) => {
   const r = await fetch(path, body === undefined ? {} : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -1540,19 +1541,21 @@ function drawOverlay(g, m) {
   g.save(); Fronts.draw(g, m); g.restore();
   if ($('showLightning').checked && run && !S.detached && S.live) drawLightning(g, m, LIGHTNING.strikes);      // the last hour's strikes, under the warnings
   // the automatic warnings in force (warnings_auto.py), NWS colours in a black casing
-  if ($('showWarnings').checked && run && run.warnings) drawWarnings(g, m, run.warnings);
-  drawBrushes(g, m);
+  if (run && run.warnings) drawWarnings(g, m, run.warnings);
+  const brushes = shown('showBrushes') || ['brush', 'coldbrush', 'inflowbrush', 'pocket'].includes(S.tool);      // always while one is in use
+  if (brushes) drawBrushes(g, m);
   {                                                    // the cold pool and inflow brushes' strokes still working
     const live = runActive() ? run : null;
     $('cpClear').classList.toggle('hidden', !live || !(live.cold_brushes || []).length);
     $('ibClear').classList.toggle('hidden', !live || !(live.inflow_brushes || []).length);
-    if (live) { drawColdBrushes(g, m, live); drawInflowBrushes(g, m, live); }
+    if (live && brushes) { drawColdBrushes(g, m, live); drawInflowBrushes(g, m, live); }
   }
-  drawPockets(g, m);
-  drawDomainShape(g, m);
+  if (brushes) drawPockets(g, m);
+  const areas = shown('showAreas') || ['fire', 'zone', 'domshape'].includes(S.tool);
+  if (areas) drawDomainShape(g, m);
   // the storm firing area: orange dashes
   const fa = (S.run && S.run.settings && S.run.settings.fire_area) || S.setup.fire_area;
-  if (fa) {
+  if (fa && areas) {
     const [ax, ay] = m.toScreen(fa[0] / 1000, fa[1] / 1000), [bx, by] = m.toScreen(fa[2] / 1000, fa[3] / 1000);
     g.save(); g.strokeStyle = 'rgba(249,115,22,.9)'; g.lineWidth = 2; g.setLineDash([10, 6]);
     g.strokeRect(Math.min(ax, bx), Math.min(ay, by), Math.abs(bx - ax), Math.abs(by - ay));
@@ -1569,10 +1572,13 @@ function drawOverlay(g, m) {
       const held = p.held < 0 ? '  · locked' : p.held > 0 ? `  · held ${Math.ceil(p.held / 60)} min` : '';
       g.fillText(`${run.fixed_cells ? 'domain' : 'patch ' + p.id}  ${p.nx}×${p.ny}${held}`, a + 4, b + 13);
     }
+  }
+  if (run && !S.detached) {
+    g.font = '11px Segoe UI';
     // refinement nests: solid, with their spacing
     // (white: the warnings' yellow, red and moccasin sit on the same storms)
     g.strokeStyle = 'rgba(255,255,255,.85)'; g.setLineDash([]); g.lineWidth = 1.5; g.fillStyle = 'rgba(255,255,255,.9)';
-    for (const p of (run.nests || [])) {
+    for (const p of (shown('showNests') && run.nests) || []) {
       const [a, b] = m.toScreen(p.x0 / 1000, p.y1 / 1000), [c, d] = m.toScreen(p.x1 / 1000, p.y0 / 1000);
       g.strokeRect(a, b, c - a, d - b);
       g.fillText(`nest ${p.id}  ${fmtM(p.dx)} m${p.hand ? ' (yours)' : ''}`, a + 4, b + 13);
@@ -1586,7 +1592,7 @@ function drawOverlay(g, m) {
     }
     g.strokeStyle = 'rgba(120,180,255,.55)'; g.setLineDash([6, 5]); g.lineWidth = 1; g.fillStyle = 'rgba(160,200,255,.8)';
     // a fixed-size domain: where new storms can start
-    const sa = runActive() && run.start_area;
+    const sa = areas && runActive() && run.start_area;
     if (sa && sa[2] > sa[0] && sa[3] > sa[1]) {
       const [a, b] = m.toScreen(sa[0] / 1000, sa[3] / 1000), [c, d] = m.toScreen(sa[2] / 1000, sa[1] / 1000);
       g.strokeStyle = 'rgba(120,180,255,.3)'; g.setLineDash([2, 4]);
@@ -1596,7 +1602,7 @@ function drawOverlay(g, m) {
   }
   // OutbreakLab mode: the square where warm-sector storms can form
   const ao = autoCfg();
-  if (ao.on) {
+  if (ao.on && areas) {
     const h = ao.area_km / 2, [a, b] = m.toScreen(-h, h), [c, d] = m.toScreen(h, -h);
     g.strokeStyle = 'rgba(255,190,90,.6)'; g.setLineDash([10, 6]); g.lineWidth = 1.2;
     g.strokeRect(a, b, c - a, d - b); g.setLineDash([]);
@@ -1604,7 +1610,7 @@ function drawOverlay(g, m) {
     g.fillText('OutbreakLab mode: storms form in the warm sector here', a + 4, d - 6);
   }
   // cities
-  if (m.scale > 1.5) {
+  if (shown('showCities') && m.scale > 1.5) {
     g.font = '11px Segoe UI'; g.fillStyle = 'rgba(220,226,235,.75)';
     const minpop = m.scale > 6 ? 5000 : m.scale > 3 ? 25000 : 100000;
     for (const c of S.cities) {
@@ -1625,10 +1631,12 @@ function drawOverlay(g, m) {
     }
   }
   if ($('showTorTracks').checked && run && run.tornado_tracks && !S.detached) drawTornadoTracks(g, m, run.tornado_tracks);
+  else TRACK_HIT = [];
   REPORT_HIT = [];
+  if (run && !S.detached && S.live && !real && isRadarProduct(S.product)) drawRadarIcons(g, m, run);   // hail and TVS icons, radar products only
   if (run && !S.detached && S.live) { drawStormReports(g, m, run.storm_reports); drawTornadoReports(g, m, run.tornado_reports); }   // chasers' reports
   if (run && !S.detached) drawProducts(g, m, run);              // watches and mesoscale discussions
-  if (run && !S.detached && $('showWarnings').checked) Warngen.drawProducts(g, m, run.wg_products);   // WarnGen's flood watches, outlooks
+  if (run && !S.detached) Warngen.drawProducts(g, m, run.wg_products);   // WarnGen's flood watches, outlooks
   Warngen.draw(g, m);                                            // the WarnGen draft being drawn
   // radars, storm starts and zones: the run's while it runs, else the setup's (what the next run gets)
   const live = runActive() ? run : null;
@@ -1637,15 +1645,19 @@ function drawOverlay(g, m) {
     const s = S.sites.find(q => q.icao === r.icao); return s ? { ...r, x: s.x * 1000, y: s.y * 1000 } : null;
   }).filter(Boolean);
   for (const r of radars) {
+    if (!shown('showRadars') && !shown('showRings')) break;
     const [x, y] = m.toScreen(r.x / 1000, r.y / 1000);
     const dow = r.kind === 'dow';
-    g.strokeStyle = r.icao === S.radar ? '#ffffff' : dow ? '#f2b84b' : '#9fc3ff'; g.lineWidth = 1.5;
-    if (dow) { g.strokeRect(x - 5, y - 4, 10, 8); } else { g.beginPath(); g.arc(x, y, 5, 0, 7); g.stroke(); }
-    g.fillStyle = '#fff'; g.font = 'bold 11px Segoe UI'; g.fillText(r.icao, x + 7, y - 6);
+    if (shown('showRadars')) {
+      g.strokeStyle = r.icao === S.radar ? '#ffffff' : dow ? '#f2b84b' : '#9fc3ff'; g.lineWidth = 1.5;
+      if (dow) { g.strokeRect(x - 5, y - 4, 10, 8); } else { g.beginPath(); g.arc(x, y, 5, 0, 7); g.stroke(); }
+      g.fillStyle = '#fff'; g.font = 'bold 11px Segoe UI'; g.fillText(r.icao, x + 7, y - 6);
+    }
+    if (!shown('showRings')) continue;
     g.strokeStyle = dow ? 'rgba(242,184,75,.35)' : 'rgba(160,190,230,.25)'; g.lineWidth = 1;
     for (const rk of dow ? [30, 60] : [100, 230]) { g.beginPath(); g.arc(x, y, rk * m.scale, 0, 7); g.stroke(); }
   }
-  // storm starts (the cell markers, hidden with the map bar's Cell markers box; not the latch pushes,
+  // storm starts (the cell markers, hidden with Settings' Cell markers switch; not the latch pushes,
   // nor the seed vortices: the cyclones draw their own L)
   const starts = !$('showCells').checked ? []
     : live && live.starts ? live.starts.filter(s => s.why !== 'latch' && s.why !== 'thermal' && s.kind !== 'vortex') : S.setup.storms;
@@ -1659,7 +1671,7 @@ function drawOverlay(g, m) {
     }
   }
   // zones
-  const zones = live && live.zones ? live.zones : S.setup.zones;
+  const zones = !areas ? [] : live && live.zones ? live.zones : S.setup.zones;
   g.strokeStyle = 'rgba(242,184,75,.7)'; g.setLineDash([4, 4]);
   for (const z of zones) {
     const [a, b] = m.toScreen(z.x0 / 1000, z.y1 / 1000), [c, d] = m.toScreen(z.x1 / 1000, z.y0 / 1000);
@@ -1701,7 +1713,7 @@ function drawTornadoZoom(g, m, run) {
   const tz = run && !S.detached ? run.tornado : null;
   $('tornadoView').classList.toggle('hidden', !tz);
   $('tornadoRemove').classList.toggle('hidden', !tz);
-  if (!tz) return;
+  if (!tz || !shown('showTorZoom')) return;
   g.save();
   const tr = tz.track || [];
   if (tr.length > 1) {
@@ -1777,67 +1789,32 @@ function drawTornadoTracks(g, m, tracks) {
 }
 
 // ------------------------------------------------------------------ the chasers' reports (reports.py)
-// tornado reports (each tornado's stage and its chasers' words), hail and wind reports, wall clouds and funnel clouds
+// tornado reports (each tornado's stage and its chasers' words), hail reports, wall clouds and funnel clouds.  Wind reports count for
+// the warnings (and are in GR2Analyst's placefile, lsr.py) but are not drawn: their triangles read as hail icons
 const STAGE_COL = { Forming: '#7fdcff', Intensifying: '#ff9a2e', Mature: '#ff2b2b', Weakening: '#ffd24a', 'Roping out': '#ff4fd8', Dissipated: '#9aa6b6' };
-const STORM_COL = { hail: '#2ecc71', wind: '#4aa3ff', wall: '#9fb3c8', rotwall: '#ff9a2e', funnel: '#ffe066' };
-const STORM_NAME = { hail: 'Hail report', wind: 'Wind report', wall: 'Wall cloud', rotwall: 'Rotating wall cloud', funnel: 'Funnel cloud' };
-const REP_SWITCH = [['repTornado', 'tornado'], ['repHail', 'hail'], ['repWind', 'wind'], ['repWall', 'wall'], ['repFunnel', 'funnel']];
-const REP_ON = (() => {                                // which kinds show (the map bar's Reports menu), kept per browser
-  let k = {};
-  try { k = JSON.parse(localStorage.getItem('arht.repKinds') || '{}'); } catch (e) { /* private window */ }
-  return Object.fromEntries(REP_SWITCH.map(([, n]) => [n, k[n] !== false]));
-})();
-const repKind = q => (q.kind === 'rotwall' ? 'wall' : q.kind);
+const STORM_COL = { hail: '#2ecc71', wall: '#9fb3c8', rotwall: '#ff9a2e', funnel: '#ffe066' };
+const STORM_NAME = { hail: 'Hail report', wall: 'Wall cloud', rotwall: 'Rotating wall cloud', funnel: 'Funnel cloud' };
+const REP_SWITCH = { tornado: 'repTornado', hail: 'repHail', wall: 'repWall', rotwall: 'repWall', funnel: 'repFunnel' };      // Settings → Overlays
 let TRACK_HIT = [], REPORT_HIT = [], reportOpen = null, reportKey = '', photoBusy = false;
 
-// GR2Analyst's storm-report look: an orange tile with a white four-point star for hail (red from 2 in) with the size in its foot, a green
-// triangle with the gust in it for wind, a tile of its own colour with a white glyph for a wall cloud, rotating wall cloud or funnel cloud
-const REPORT_TILE = { hail: '#ff6e05', hailBig: '#dc1900', wind: '#40ff40', wall: '#788ca0', rotwall: '#ff9a2e', funnel: '#e8be28', tornado: '#c000c0' };
-const BIG_HAIL = 2.0;
-const TORNADO_BARS = [[-7, 0, 7.4], [-3.5, 0.9, 5.4], [0, 1.6, 3.6], [3.5, 1.2, 2.0], [7, 0, 0.7]];   // [y, centre x, half length], as lsr.py
-function tile(g, w, h, r, fill) {
-  g.beginPath(); g.roundRect ? g.roundRect(-w / 2, -h / 2, w, h, r) : g.rect(-w / 2, -h / 2, w, h);
-  g.fillStyle = fill; g.fill(); g.lineWidth = 1.5; g.strokeStyle = '#000'; g.stroke();
+// the reports' icons: GR2Analyst's storm-report tiles, one sheet with the placefile's (lsr.py KINDS, LEVELS), the size in the foot
+const REP_FIRST = { tornado: 0, funnel: 1, wall: 2, rotwall: 3, hail: 4 }, REP_LEVELS = { hail: [1, 1.75, 2.5, 4] };
+const SHEETS = {};                                     // the icon sheets (data/icons), each loaded when first drawn
+function sheet(name) {
+  let im = SHEETS[name];
+  if (!im) { im = SHEETS[name] = new Image(); im.onload = () => map.redraw(); im.src = '/poll/' + name; }
+  return im.complete && im.naturalWidth ? im : null;
 }
-function star(g, cx, cy, r) {                       // the four-point sparkle: |x|^0.6 + |y|^0.6 = r^0.6
-  g.beginPath();
-  for (let i = 0; i <= 48; i++) {
-    const a = i / 48 * Math.PI * 2, c = Math.cos(a), sn = Math.sin(a);
-    const px = cx + r * Math.sign(c) * Math.pow(Math.abs(c), 3.33), py = cy + r * Math.sign(sn) * Math.pow(Math.abs(sn), 3.33);
-    i ? g.lineTo(px, py) : g.moveTo(px, py);
-  }
-  g.closePath(); g.fillStyle = '#fff'; g.fill();
-}
-function stormIcon(g, x, y, s, kind, q) {
-  const k = s / 11.5;
+function reportIcon(g, x, y, s, kind, size) {
+  const k = s / 11.5, n = REP_FIRST[kind] + (REP_LEVELS[kind] || []).filter(v => size >= v).length;
+  const im = sheet('report-tiles-2x.png');
   g.save(); g.translate(x, y); g.scale(k, k);
-  g.lineCap = 'round'; g.lineJoin = 'round';
-  g.textAlign = 'center'; g.textBaseline = 'middle';
-  if (kind === 'hail') {
-    const big = q && q.hail >= BIG_HAIL;
-    tile(g, 23, 29, 3.2, big ? REPORT_TILE.hailBig : REPORT_TILE.hail);
-    star(g, 0, -5.2, 6.6);
-    if (q && q.hail) { g.font = '11px Arial, sans-serif'; g.fillStyle = big ? '#fff' : '#000'; g.fillText(String(+q.hail.toFixed(2)), 0, 9.5); }
-  } else if (kind === 'wind') {
-    g.beginPath(); g.moveTo(0, -12.5); g.lineTo(13, 10.5); g.lineTo(-13, 10.5); g.closePath();
-    g.fillStyle = REPORT_TILE.wind; g.fill(); g.lineWidth = 1.5; g.strokeStyle = '#000'; g.stroke();
-    if (q && q.mph) { g.font = '10px Arial, sans-serif'; g.fillStyle = '#000'; g.fillText(String(q.mph), 0, 3.5); }
-  } else {
-    tile(g, 23, 23, 3.2, REPORT_TILE[kind] || REPORT_TILE.wall);
-    g.fillStyle = '#fff'; g.strokeStyle = '#fff'; g.lineWidth = 1.7;
-    if (kind === 'funnel') {                                            // a funnel that stops short of the ground
-      g.beginPath(); g.moveTo(-6.5, -6); g.lineTo(6.5, -6); g.stroke();
-      g.beginPath(); g.moveTo(-4.8, -4.5); g.lineTo(4.8, -4.5); g.lineTo(0, 5.5); g.closePath(); g.fill();
-    } else {                                                            // a wall cloud: a block lowered under the base (rotating: an arc round it)
-      g.beginPath(); g.moveTo(-7.5, -5.5); g.lineTo(7.5, -5.5); g.stroke();
-      g.fillRect(-3.8, -5.5, 7.6, 6.5);
-      if (kind === 'rotwall') { g.lineWidth = 1.4; g.beginPath(); g.arc(0, -1, 8, 3.5, 8.2); g.stroke(); }
-    }
-  }
+  if (im) g.drawImage(im, 64 * n, 0, 64, 64, -16, -16, 32, 32);
+  if (size) { g.font = '10px Arial, sans-serif'; g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(String(+size.toFixed(2)), 0, 9.3); }
   g.restore();
 }
 function drawStormReports(g, m, list) {
-  list = (list || []).filter(q => REP_ON[repKind(q)]);
+  list = (list || []).filter(q => shown(REP_SWITCH[q.kind]));
   if (!list.length) return;
   g.save(); g.textBaseline = 'middle';
   const key = q => (q.storm ?? 'r' + q.rot) + q.kind, newest = new Map();
@@ -1847,9 +1824,9 @@ function drawStormReports(g, m, list) {
     if (x < -40 || y < -40 || x > m.W + 40 || y > m.H + 40) continue;
     const last = newest.get(key(q)) === q;
     g.globalAlpha = last ? 1 : 0.55;
-    stormIcon(g, x, y, last ? 11.5 : 9, q.kind, q);
-    if (last && q.kind !== 'hail' && q.kind !== 'wind') {
-      const t = q.kind === 'hail' ? `${q.hail.toFixed(2)} in` : q.kind === 'wind' ? `${q.mph} mph` : STORM_NAME[q.kind];
+    reportIcon(g, x, y, last ? 11.5 : 9, q.kind, q.hail);
+    if (last && q.kind !== 'hail') {
+      const t = STORM_NAME[q.kind];
       g.font = '700 10px Inter, Segoe UI, sans-serif';
       const w = g.measureText(t).width + 10;
       g.fillStyle = 'rgba(8,10,14,.88)'; g.fillRect(x + 12, y - 8, w, 16);
@@ -1860,19 +1837,66 @@ function drawStormReports(g, m, list) {
   }
   g.restore();
 }
-// a tornado icon: a dark tile with the stage's colour round it and a white funnel under a cloud base
-function tornadoIcon(g, x, y, s, col, lead) {
-  const k = s / 11.5;
-  g.save(); g.translate(x, y); g.scale(k, k);
-  tile(g, 23, 23, 3.2, REPORT_TILE.tornado);
-  g.strokeStyle = '#fff'; g.lineWidth = 2.4; g.lineCap = 'round';   // the funnel: stacked bars narrowing as it bends down (lsr.TORNADO_BARS)
-  for (const [yy, cx, hw] of TORNADO_BARS) { g.beginPath(); g.moveTo(cx - hw, yy); g.lineTo(cx + hw, yy); g.stroke(); }
-  if (lead) { g.fillStyle = col; g.strokeStyle = '#000'; g.lineWidth = 1.2; g.beginPath(); g.arc(9, 9, 3.4, 0, 7); g.fill(); g.stroke(); }   // its stage's colour
+// ------------------------------------------------------------------ GR2Analyst's own storm icons: hail and TVS (GR-MDA)
+const TVS_COL = { rotation: '#00ff00', strong: '#ffff00', tornado: '#ff0000', violent: '#ff00ff' };      // GR-MDA's weak .. extreme
+const TVS_NAME = { rotation: 'Weak rotation', strong: 'Moderate rotation', tornado: 'Strong rotation', violent: 'Extreme rotation' };
+const TVS_TYPE = { aloft: 'Mesocyclone aloft: no rotation at the lowest tilt', low: 'Rotation at the lowest tilt', tds: 'Rotation at the lowest tilt with a tornado debris signature' };
+// green at 1 in, yellow at 2.25, red at 3.5, magenta at 4.75, purple above
+const hailColor = inch => `hsl(${Math.max(168 - 48 * inch, -84)}, 100%, 50%)`;
+// the icon of its quarter inch in the user's GR2Analyst hail sheet (data/icons/hail_icons.png: 4 across, 0 to 4.75 in and up)
+function hailIcon(g, x, y, inch) {
+  const im = sheet('hail-icons.png'), n = Math.min(19, Math.floor(inch * 4 + 0.01));
+  if (im) g.drawImage(im, 31 * (n % 4), 31 * Math.floor(n / 4), 31, 31, Math.round(x) - 15, Math.round(y) - 15, 31, 31);
+}
+// GR-MDA's three: an arrow ring (aloft), an inverted triangle (at the lowest tilt), one with an underscore (and a debris signature);
+// ~21 px at every zoom, thin-lined, as on GR2Analyst's screen
+function tvsIcon(g, x, y, type, col) {
+  g.save(); g.translate(x, y); g.scale(0.8, 0.8); g.lineCap = 'butt'; g.lineJoin = 'miter';
+  const lines = new Path2D(), heads = new Path2D();
+  if (type === 'aloft') {
+    for (const s of [1, -1]) {                                        // counter-clockwise: down on the left, up on the right
+      lines.moveTo(s * 10 * Math.cos(-1.0), s * 10 * Math.sin(-1.0)); lines.arc(0, 0, 10, s > 0 ? -1.0 : -1.0 + Math.PI, s > 0 ? -Math.PI : 0, true);
+      heads.moveTo(-s * 14, -s * 0.5); heads.lineTo(-s * 6, -s * 0.5); heads.lineTo(-s * 10, s * 7.5); heads.closePath();
+    }
+  } else {
+    lines.moveTo(-10.5, -10.5); lines.lineTo(10.5, -10.5); lines.lineTo(0, 9); lines.closePath();
+    if (type === 'tds') { lines.moveTo(-10, 12); lines.lineTo(10, 12); }
+  }
+  g.strokeStyle = '#000'; g.lineWidth = 4.6; g.stroke(lines); g.lineWidth = 2.4; g.stroke(heads);          // the black outline
+  g.strokeStyle = g.fillStyle = col; g.lineWidth = 2.2; g.stroke(lines); g.fill(heads);
   g.restore();
+}
+function drawRadarIcons(g, m, run) {
+  const put = (list, draw, hit) => {
+    for (const q of list || []) {
+      const [x, y] = m.toScreen(q.x / 1000, q.y / 1000);
+      if (x < -20 || y < -20 || x > m.W + 20 || y > m.H + 20) continue;
+      draw(x, y, q); REPORT_HIT.push({ x, y, [hit]: q });
+    }
+  };
+  if (shown('icoHail')) put(run.hail_icons, (x, y, q) => hailIcon(g, x, y, q.size), 'mehs');
+  if (shown('icoTvs')) put(run.tvs_icons, (x, y, q) => tvsIcon(g, x, y, q.type, TVS_COL[q.state]), 'tvs');
+}
+function hailCard(q) {
+  reportOpen = null;
+  rptCard(`<b style="color:${hailColor(q.size)}">Hail ${q.size.toFixed(2)} in</b>`,
+    `<div class="rpt-desc">Maximum expected hail size in this storm</div><div class="rpt-meta">0-3 km reflectivity: ${q.dbz} dBZ</div>`);
+}
+function tvsCard(q) {
+  reportOpen = null;
+  rptCard(`<b style="color:${TVS_COL[q.state]}">${TVS_NAME[q.state]}</b>`,
+    `<div class="rpt-desc">${TVS_TYPE[q.type]}</div><div class="rpt-meta">Low-level Vrot <b>${q.vrot_kt} kt</b> (peak ${q.peak_kt} kt), ${q.trend}</div>
+     <div class="rpt-meta">2-5 km updraft helicity ${q.uh} m²/s² · followed for ${Math.round(q.age / 60)} min${q.tor !== null ? ` · tornado #${q.tor}` : ''}</div>`);
+}
+function tornadoIcon(g, x, y, s, col, lead) {
+  reportIcon(g, x, y, s, 'tornado');
+  if (!lead) return;                                              // the newest report: its stage's colour in the corner
+  const k = s / 11.5;
+  g.fillStyle = col; g.strokeStyle = '#000'; g.lineWidth = 1.2 * k; g.beginPath(); g.arc(x + 9 * k, y + 9 * k, 3.4 * k, 0, 7); g.fill(); g.stroke();
 }
 // each chaser's latest report where they stand, a dashed line to the tornado; the newest one labelled
 function drawTornadoReports(g, m, list) {
-  if (!REP_ON.tornado || !list || !list.length) return;
+  if (!shown('repTornado') || !list || !list.length) return;
   g.save(); g.textBaseline = 'middle'; g.lineJoin = 'round';
   const off = (x, y) => x < -60 || y < -60 || x > m.W + 60 || y > m.H + 60;
   for (const r of list) {
@@ -1908,14 +1932,16 @@ function drawTornadoReports(g, m, list) {
 const WATCH_COL = { TOR: '#ff3030', PDS_TOR: '#ff00c8', SVR: '#40aaff', MCD: '#e8c36a', FAM: '#ff0050' };
 const pcol = (key, p) => WATCH_COL[key === 'mcd' ? (p.kind === 'FAM' ? 'FAM' : 'MCD') : p.kind];
 function drawProducts(g, m, run) {
+  const fill = +$('prodFill').value, thick = +$('prodThick').value;
   g.save();
   const path = r => { g.beginPath(); r.forEach(([x, y], i) => { const [px, py] = m.toScreen(x, y); i ? g.lineTo(px, py) : g.moveTo(px, py); }); g.closePath(); };
   for (const [list, key] of [[run.mcds, 'mcd'], [run.watches, 'watch']]) for (const p of list || []) {
-    if (!p.active) continue;
+    if (!p.active || !shown(key === 'mcd' ? 'showMcd' : 'showWatch')) continue;
     const col = pcol(key, p), rings = key === 'watch' && p.rings.length ? p.rings.flat() : [p.poly];     // a watch is its counties
-    g.strokeStyle = col; g.fillStyle = col; g.lineWidth = key === 'mcd' ? 2.5 : 2; g.setLineDash(key === 'mcd' ? [8, 5] : []);
-    for (const r of rings) { path(r); if (key === 'watch') { g.globalAlpha = 0.1; g.fill(); g.globalAlpha = 1; } g.stroke(); }
+    g.strokeStyle = col; g.fillStyle = col; g.lineWidth = (key === 'mcd' ? 2.5 : 2) * thick; g.setLineDash(key === 'mcd' ? [8, 5] : []);
+    for (const r of rings) { path(r); if (key === 'watch') { g.globalAlpha = fill; g.fill(); g.globalAlpha = 1; } g.stroke(); }
     g.setLineDash([]);
+    if (!shown('showProdLabels')) continue;
     const pts = p.poly.map(([x, y]) => m.toScreen(x, y)), cx = pts.reduce((a, q) => a + q[0], 0) / pts.length, cy = pts.reduce((a, q) => a + q[1], 0) / pts.length;
     const t = key === 'mcd' ? `MD ${String(p.id).padStart(4, '0')}${p.kind === 'FAM' ? ' PDS' : ''}` : `${p.short} ${p.id}`;
     g.font = 'bold 11px Arial'; const w = g.measureText(t).width + 10;
@@ -1935,7 +1961,7 @@ async function productCard({ key, p }) {
 // the report under a click on the map (world km), or null
 function reportAt(x, y) {
   const [px, py] = map.toScreen(x, y);
-  const hit = REPORT_HIT.concat(TRACK_HIT).map(h => [Math.hypot(h.x - px, h.y - py), h]).filter(h => h[0] <= (h.trk ? 10 : 16)).sort((p, q) => p[0] - q[0])[0];
+  const hit = REPORT_HIT.concat(TRACK_HIT).map(h => [Math.hypot(h.x - px, h.y - py), h]).filter(h => h[0] <= (h.trk ? 10 : 16)).sort((p, q) => !!p[1].trk - !!q[1].trk || p[0] - q[0])[0];      // a track last: the icons sit on it
   return hit ? hit[1] : null;
 }
 function rptCard(head, body) {
@@ -1946,8 +1972,8 @@ function rptCard(head, body) {
 }
 function stormCard(q) {
   reportOpen = null;
-  const why = q.kind === 'hail' || q.kind === 'wind'
-    ? '<div class="rpt-meta">Reports like this make the severe thunderstorm warning an observed one (hail of 1 in or more, gusts of 58 mph or more).</div>'
+  const why = q.kind === 'hail'
+    ? '<div class="rpt-meta">Reports like this make the severe thunderstorm warning an observed one (hail of 1 in or more).</div>'
     : q.vrot_kt ? `<div class="rpt-meta">The model's low-level rotation under it: ${q.vrot_kt} kt</div>` : '';
   rptCard(`<b style="color:${STORM_COL[q.kind]}">${STORM_NAME[q.kind] || 'Report'}</b>`,
     `<div class="rpt-desc">${esc(q.desc)}</div><div class="rpt-meta"><b>${esc(q.name)}</b> · ${esc(q.who)}</div>
@@ -1956,7 +1982,7 @@ function stormCard(q) {
 function trackCard(tr) {                     // a tornado track's card (a click on its path): rating, wind, length, casualties
   reportOpen = null;
   let km = 0;
-  for (let i = 1; i < tr.pts.length; i++) km += Math.hypot(tr.pts[i][1] - tr.pts[i - 1][1], tr.pts[i][2] - tr.pts[i - 1][2]);
+  for (let i = 1; i < tr.pts.length; i++) km += Math.hypot(tr.pts[i][1] - tr.pts[i - 1][1], tr.pts[i][2] - tr.pts[i - 1][2]) / 1000;
   rptCard(`<b style="color:${EF_COLORS[tr.ef]}">Tornado #${tr.id} · EF${tr.ef}</b>`,
     `<div class="rpt-meta">Peak wind ${tr.mph} mph · ${(km / 1.609).toFixed(1)} mi long · ${Math.round((tr.t1 - tr.t0) / 60)} min on the ground${tr.active ? ' (still down)' : ''}</div>
      <div class="rpt-meta">${tr.inj} injured · ${tr.dead} killed</div>`);
@@ -2141,11 +2167,11 @@ async function onMapClick(x, y) {
   if (S.tool === 'tclow') { try { await Trop.place(x, y); } catch (e) { alert('Surface low: ' + e.message); } return; }
   if (S.tool === 'pan') {
     const rep = reportAt(x, y);
-    if (rep) { if (rep.trk) trackCard(rep.trk); else if (rep.prod) productCard(rep.prod); else if (rep.storm) stormCard(rep.storm); else { reportKey = ''; reportCard(rep.tid); } return; }
+    if (rep) { if (rep.trk) trackCard(rep.trk); else if (rep.prod) productCard(rep.prod); else if (rep.storm) stormCard(rep.storm); else if (rep.mehs) hailCard(rep.mehs); else if (rep.tvs) tvsCard(rep.tvs); else { reportKey = ''; reportCard(rep.tid); } return; }
     const st = Metar.hit(x, y);
     if (st) { Metar.card(st.icao); return; }
     const cyc = Trop.hit(x, y);
-    const warn = !cyc && $('showWarnings').checked && !S.detached ? Warngen.warningAt(x, y) : null;
+    const warn = !cyc && !S.detached ? Warngen.warningAt(x, y) : null;
     if (warn) { Warngen.showWarning(warn); return; }                   // a warning: its details in the WarnGen tab
     Trop.card(cyc);
     return;
@@ -2252,7 +2278,7 @@ async function saveWarnColors(body) {
 
 function drawWarnings(g, m, list) {
   const order = { FFW: 0, SPS: 1, SVR: 2, TOR: 3 }, look = Warngen.style();       // WarnGen's Map display settings
-  const on = list.filter(w => w.active).sort((a, b) => order[a.kind] - order[b.kind]);
+  const on = list.filter(w => w.active && shown('show' + w.kind)).sort((a, b) => order[a.kind] - order[b.kind]);
   for (const w of on) {
     const [kind, wd0, cs0] = WARN_STYLE[w.code] || WARN_STYLE.SVR, col = S.warnColors[kind] || '#fff';
     const wd = wd0 * look.thick, cs = cs0 * look.thick;
@@ -2774,6 +2800,35 @@ function dialize(input) {
   render();
 }
 
+// the map's overlays (Settings → Overlays): each one's switch, and how the watches and discussions look, kept per browser
+function bindOverlays() {
+  const box = $('overlays'), all = [...document.querySelectorAll('#overlays input')], key = 'arht.overlays';
+  const get = el => (el.type === 'checkbox' ? el.checked : el.value);
+  const set = (el, v) => { if (el.type === 'checkbox') el.checked = v; else el.value = v; };
+  const apply = () => { map.showCounties = shown('showCounties'); map.redraw(); };
+  const change = f => {                                 // many at once; each one's own handler still runs
+    for (const el of all) { const v = f(el); if (v !== get(el)) { set(el, v); el.dispatchEvent(new Event('change')); } }
+    keep();
+  };
+  const keep = () => {
+    try { localStorage.setItem(key, JSON.stringify(Object.fromEntries(all.map(el => [el.id, get(el)])))); } catch (e) { /* private window */ }
+    apply();
+  };
+  let saved = {};
+  try {
+    saved = JSON.parse(localStorage.getItem(key) || 'null');
+    if (!saved) {                                      // 2.3.0 kept only the report kinds
+      const old = JSON.parse(localStorage.getItem('arht.repKinds') || '{}');
+      saved = Object.fromEntries(Object.entries(old).filter(([k]) => REP_SWITCH[k]).map(([k, v]) => [REP_SWITCH[k], v]));
+    }
+  } catch (e) { saved = {}; }
+  for (const el of all) if (el.id in saved) set(el, saved[el.id]);
+  apply();
+  box.addEventListener('input', keep);
+  $('ovNone').onclick = () => change(el => (el.type === 'checkbox' ? false : get(el)));
+  $('ovReset').onclick = () => change(el => (el.type === 'checkbox' ? el.defaultChecked : el.defaultValue));
+}
+
 function bindUI() {
   document.querySelectorAll('input[data-dial]').forEach(dialize);
   applyTheme(document.documentElement.getAttribute('data-theme') === 'dark', false);
@@ -2826,6 +2881,7 @@ function bindUI() {
   Trop.init();
   Init.init();
   Metar.init();
+  bindOverlays();
   Vol.init();
   Warngen.init();
   $('saveSetup').onclick = () => Presets.save(false);
@@ -3014,8 +3070,6 @@ function bindUI() {
     else showFrame();                     // grid products: smooth or cells are built when drawn
   };
   $('palRemove').onclick = removePalette;
-  $('showPatches').onchange = () => map.redraw();
-  $('showCounties').onchange = () => { map.showCounties = $('showCounties').checked; map.redraw(); };
   {
     let b = 'plain';
     try { b = localStorage.getItem('arht.basemap') || 'plain'; } catch (e) { /* private window */ }
@@ -3027,21 +3081,9 @@ function bindUI() {
       if (window.volBaseChanged) window.volBaseChanged($('basemap').value);
     };
   }
-  $('showTorTracks').onchange = () => map.redraw();
-  $('showCycTrack').onchange = () => map.redraw();
-  $('showWarnings').onchange = () => map.redraw();
-  $('showLightning').onchange = () => { if ($('showLightning').checked) fetchLightning(); else map.redraw(); };
-  $('showLightningAll').onchange = () => map.redraw();
+  $('showLightning').onchange = fetchLightning;
   setInterval(fetchLightning, 4000);
   setInterval(() => { if ($('showLightning').checked && lightningFlashing()) map.redraw(); }, 250);       // the flashes fading out
-  for (const [id, kind] of REP_SWITCH) {              // the Reports menu: which chasers' reports show
-    $(id).checked = REP_ON[kind];
-    $(id).onchange = () => {
-      REP_ON[kind] = $(id).checked;
-      try { localStorage.setItem('arht.repKinds', JSON.stringify(REP_ON)); } catch (e) { /* private window */ }
-      map.redraw();
-    };
-  }  $('showCells').onchange = () => map.redraw();
   $('warnColors').onchange = e => {
     const k = e.target.dataset.warn;
     if (k) saveWarnColors({ colors: { ...S.warnColors, [k]: e.target.value } });

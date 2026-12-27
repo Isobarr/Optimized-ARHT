@@ -663,26 +663,17 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/loop/sources":
                 from . import loops
                 d = self._run_dir(q.get("run"))
-                return self._json({"run": d.name, "sources": loops.sources(d)})
+                return self._json({"run": d.name, "sources": loops.sources(d), "tornadoes": loops.tornadoes(d)})
             if path == "/api/loop/status":
                 from .loops import LOOPS
                 return self._json(LOOPS.status(q.get("job", "")))
             if path == "/api/loop/file":
                 from .loops import OUT
                 f = OUT / Path(q.get("name", "")).name
-                if f.suffix.lower() != ".gif" or not f.is_file():
+                if f.suffix.lower() not in (".gif", ".mp4") or not f.is_file():
                     return self._error(404, "no such loop")
-                data = f.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "image/gif")
-                self.send_header("Content-Length", str(len(data)))
-                if q.get("download"):
-                    self.send_header("Content-Disposition", f'attachment; filename="{f.name}"')
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(data)
-                return None
+                return self._send_range(f.read_bytes(), f.stat().st_mtime, "image/gif" if f.suffix.lower() == ".gif" else "video/mp4",
+                                        f.name if q.get("download") else None)
             if path == "/api/survey":
                 return self._survey_json(q.get("run"))
             if path == "/api/survey/download":
@@ -1354,7 +1345,7 @@ class Handler(BaseHTTPRequestHandler):
             # the storm chasers' reports (reports.py) as local storm reports (lsr.py)
             from . import lsr
             host = self.headers.get("Host") or f"127.0.0.1:{_NET['port']}"
-            return self._send(200, lsr.placefile(sim, f"http://{host}/poll/report-icons.png").encode(), "text/plain")
+            return self._send(200, lsr.placefile(sim, f"http://{host}/poll/report-tiles-2.png").encode(), "text/plain")
         if parts[0].lower() == "watches.txt" and len(parts) == 1:
             # watches and mesoscale discussions (outlook.py)
             if sim is None:
@@ -1362,9 +1353,12 @@ class Handler(BaseHTTPRequestHandler):
             with sim.lock:
                 body = sim.outlook.placefile(sim.proj)
             return self._send(200, body.encode(), "text/plain")
-        if parts[0].lower() == "report-icons.png" and len(parts) == 1:
+        if parts[0].lower() in ("report-tiles-2.png", "report-tiles-2x.png") and len(parts) == 1:     # GR2Analyst's; the map's
             from . import lsr
-            return self._send(200, lsr.icon_sheet(), "image/png", cache=True)
+            return self._send(200, lsr.icon_sheet(2 if parts[0].lower().endswith("x.png") else 1), "image/png", cache=True)
+        if parts[0].lower() == "hail-icons.png" and len(parts) == 1:              # the map's hail icons
+            from . import lsr
+            return self._send(200, (lsr.ICONS / "hail_icons.png").read_bytes(), "image/png", cache=True)
         if parts[0].lower() == "survey.txt" and len(parts) == 1:
             # the damage survey (survey.py) of the run on the map, or the newest one: EF-coloured tracks, labels
             try:
@@ -1450,8 +1444,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, "no such swath image (a newer one is in the placefile)")
         return self._send(200, got[0], "image/png", cache=True)
 
-    def _send_range(self, data: bytes, modified: float):
-        """A file, or the part of it a "Range: bytes=a-b" header asks for (one range)."""
+    def _send_range(self, data: bytes, modified: float, ctype: str = "application/octet-stream", download: str | None = None):
+        """A file, or the part of it a "Range: bytes=a-b" header asks for (one range); ``download``: saved under that name."""
         size = len(data)
         m = re.fullmatch(r"\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*", self.headers.get("Range") or "")
         if_range = self.headers.get("If-Range")
@@ -1472,7 +1466,9 @@ class Handler(BaseHTTPRequestHandler):
         else:
             part = data
             self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Type", ctype)
+        if download:
+            self.send_header("Content-Disposition", f'attachment; filename="{download}"')
         self.send_header("Content-Length", str(len(part)))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Last-Modified", email.utils.formatdate(modified, usegmt=True))
@@ -1584,22 +1580,30 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/remote/config":
                 from . import remote
                 return self._json(dict(remote.update(body), urls=self._remote_urls(), viewer_urls=self._viewer_urls()))
+            if path == "/api/loop/cancel":
+                from .loops import LOOPS
+                LOOPS.cancel(str(body.get("job", "")))
+                return self._json({"ok": True})
             if path == "/api/loop/make":
                 # a radar loop (loops.py) in the background: its job id, then /api/loop/status
-                from .loops import LOOPS, PRODUCTS
+                from .loops import LOOPS, MAX_PRODUCTS, PRODUCTS
                 d = self._run_dir(body.get("run"))
-                prod = str(body.get("product", "BR")).upper()
-                if prod not in PRODUCTS:
-                    return self._error(400, f"product is one of {', '.join(PRODUCTS)}")
-                pal = body.get("palette") or None
-                if pal and not (Path(pal).suffix.lower() == ".pal" and LIBRARY.allowed(Path(pal))):
+                prods = [(str(p.get("product", "")).upper(), p.get("palette") or None) for p in body.get("products") or []]
+                if not 1 <= len(prods) <= MAX_PRODUCTS or any(p not in PRODUCTS for p, _ in prods):
+                    return self._error(400, f"products: 1 to {MAX_PRODUCTS} of {', '.join(PRODUCTS)}")
+                if any(pal and not (Path(pal).suffix.lower() == ".pal" and LIBRARY.allowed(Path(pal))) for _, pal in prods):
                     return self._error(400, "that color table is not in the viewer's library")
-                size = body.get("size") or [1280, 720]
-                job = LOOPS.start(run_dir=d, site=str(body["site"]).upper(), product=prod, tilt=float(body.get("tilt", 0.5)),
-                                  first=body.get("first"), last=body.get("last"), box=body["box"], palette_path=pal,
-                                  size=(max(320, min(int(size[0]), 3840)), max(240, min(int(size[1]), 2160))),
-                                  frame_ms=max(40, min(int(body.get("frame_ms", 250)), 5000)),
-                                  tracks=bool(body.get("tracks", True)))
+                gif = body.get("format") == "gif"
+                w, h = (int(v) for v in body.get("size") or [1280, 720])
+                top = 1920 if gif else 3840
+                follow = body.get("follow")                                  # None, "storm" or a tornado's id
+                job = LOOPS.start(run_dir=d, site=str(body["site"]).upper(), products=prods, tilt=float(body.get("tilt", 0.5)),
+                                  first=body.get("first"), last=body.get("last"), box=body["box"],
+                                  size=(max(320, min(w, top)), max(240, min(h, top))), fmt="gif" if gif else "mp4",
+                                  scan_ms=max(40, min(int(body.get("scan_ms", 250)), 5000)),
+                                  fps=max(10, min(int(body.get("fps", 60)), 50 if gif else 60)), smooth=bool(body.get("smooth", True)),
+                                  turns=bool(body.get("turns")), follow=follow if follow in (None, "storm") else int(follow),
+                                  at=None if body.get("at") is None else float(body["at"]), tracks=bool(body.get("tracks", True)))
                 return self._json({"job": job})
             if path == "/api/gr2/dow":
                 # a DOW's new parking spot into GR2Analyst's site table (one Windows prompt); restart GR2Analyst

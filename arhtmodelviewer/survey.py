@@ -240,7 +240,7 @@ class Survey:
         """GRLevelX placefile: each track as on the map -- a dark casing, then each stretch in its EF's colour and
         width -- and a label at its start."""
         lines = [f"Title: OARHT damage survey ({self.run_id})", f"RefreshSeconds: {refresh}",
-                 "Threshold: 999", ""]
+                 "Threshold: 999", 'Font: 1, 12, 1, "Arial"', ""]
         for r in self.rows:
             segs = self.segments(r)
             if not segs:

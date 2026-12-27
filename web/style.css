@@ -456,15 +456,6 @@ aside#panel { width: 434px; min-width: 434px; flex-direction: row; }
 .rpt-card .rpt-line { border-top: 1px solid var(--line); padding: 5px 0; }
 .rpt-card .rpt-line i { color: var(--muted); font-style: normal; font-size: 11px; margin-left: 4px; }
 .rpt-card .rpt-line span { color: var(--muted); font-size: 11px; }
-/* the map bar's Reports menu: switches that drop down under it */
-#mapbar .chk-menu { position: relative; }
-#mapbar .chk-menu summary { height: 28px; display: flex; align-items: center; padding: 0 8px; font-size: 12px; cursor: pointer;
-  border: 1px solid var(--line2); border-radius: 6px; list-style: none; }
-#mapbar .chk-menu summary::-webkit-details-marker { display: none; }
-#mapbar .chk-menu summary::after { content: ' ▾'; white-space: pre; }
-#mapbar .chk-menu-list { position: absolute; top: 32px; left: 0; z-index: 20; display: flex; flex-direction: column; gap: 4px; padding: 8px 6px;
-  background: var(--glass); border: 1px solid var(--line2); border-radius: 8px; box-shadow: var(--shadow); white-space: nowrap;
-  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
 .occl-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 /* the 3-D view (volume.js) */
 #mapbar .tool { height: 28px; font-size: 12px; padding: 0 10px; }
@@ -536,11 +527,21 @@ aside#panel { width: 434px; min-width: 434px; flex-direction: row; }
 /* loop maker (loopmaker.js) */
 .lm-box { width: min(1500px, 97vw); height: min(860px, 94vh); }
 .lm-body { flex: 1; display: flex; min-height: 0; }
-.lm-form { width: 300px; padding: var(--s3) var(--s4); display: flex; flex-direction: column; gap: 8px; border-right: 1px solid var(--line); overflow: auto; }
+.lm-form { width: 340px; flex: none; padding: var(--s3) var(--s4); display: flex; flex-direction: column; gap: 8px; border-right: 1px solid var(--line); overflow: auto; }
 .lm-form label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+.lm-field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+#lmRows { display: flex; flex-direction: column; gap: 5px; }
+.lm-prod { display: grid; grid-template-columns: 1fr 1fr 28px; gap: 5px; }
+.lm-prod select { min-width: 0; width: 100%; }
+.lm-foot { position: sticky; bottom: calc(-1 * var(--s3)); margin-top: auto; padding: 8px 0 var(--s3); background: var(--panel); }
+.lm-foot p { overflow-wrap: anywhere; }
+.lm-pair { display: flex; gap: 8px; }
+.lm-pair label { flex: 1; min-width: 0; }
+.lm-pair select { width: 100%; }
+.lm-form label.hidden { display: none; }
 .lm-form label.chk { flex-direction: row; align-items: center; gap: 6px; }
 .lm-view { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: var(--s3); min-width: 0; background: #0e1014; }
-.lm-view img { max-width: 100%; max-height: calc(100% - 30px); object-fit: contain; }
+.lm-view img, .lm-view video { max-width: 100%; max-height: calc(100% - 30px); object-fit: contain; }
 .lm-view a { color: #9fc3ff; }
 
 /* ---------------------------------------------------------------- signed in over Tailscale (app.js applyRole)
@@ -815,7 +816,10 @@ body.view-only #toolLoop, body.view-only #shiftLatch, body.view-only .filebtn:ha
 .set-btns .filebtn, .set-btns button { height: 30px; padding: 0 12px; font-size: 12px; width: auto; }
 .set-checks { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; }
 .set-checks label.chk { font-size: 12.5px; }
-.set-block .chk-menu { align-self: flex-start; }
+.ov-group { display: flex; flex-direction: column; gap: 8px; padding: 10px 0 12px; border-top: 1px solid var(--line); }
+.ov-group h4 { margin: 0; font-size: 12.5px; font-weight: 600; color: var(--text); }
+#tab-settings .ov-group .set-row { display: grid; grid-template-columns: 52px 1fr; }
+.ov-group .set-row input { width: 100%; }
 .set-block .meta { margin: 0; font-size: 11px; color: var(--dim); line-height: 1.45; }
 .set-block .wf-field { margin: 0; }
 #tab-settings label.set-row { display: flex; flex-direction: row; align-items: center; justify-content: flex-start; text-align: left;

@@ -32,10 +32,12 @@ const Vol = (() => {
   // the camera: "orbit" (turn around the box), "free" (fly: WASD, Q/E, drag to look) or "ground" (a chaser's eye,
   // EYE_KM above the ground, walking or driving with WASD); fp: the free and ground cameras' place (km from the
   // box's middle, km up) and where they look
-  const CAM0 = { mode: 'orbit', yaw: -0.75, pitch: 0.38, dist: 3.6, px: 0, py: 0 };
+  // ``at``: the estimated tornado (its track's id) the orbit turns around, null: the box's middle
+  const CAM_RADAR = { pitch: 0.38, dist: 3.6 }, CAM_CLOUD = { pitch: 0.10, dist: 2.7 };
+  const CAM0 = { mode: 'orbit', yaw: -0.75, px: 0, py: 0, at: null, ...CAM_CLOUD };
   const cam = { ...CAM0, fp: null, speed: 1 };
   const EYE_KM = 0.002;
-  let noiseTex = null, gMap = null;
+  let noiseTex = null, gMap = null, tors = [];     // tors: the estimated tornadoes in the box (estTornadoes)
   const insTex = [];                               // the nests' volumes (volume.py insets)
   let lightProg = null, lightTex = null, lightFbo = null, lightKey = '';   // the cloud view's light volume                 // the cloud's detail noise; the ground under the box (km)
   // the cloud view's frames, jittered and averaged while the view is still (half size, no smoothing while it moves)
@@ -264,7 +266,84 @@ const Vol = (() => {
   // rims, glowing insides), a two-lobe phase (silver edges toward the sun) and the sky's light, which the cloud
   // above blocks (dark bases, the gloom under the anvil).  Haze grows with distance; the frames are jittered and
   // averaged while the view is still.
-  const FS_CLOUD = `#version 300 es
+  const TOR_GLSL = `  // The estimated tornadoes: the ones the run tracks but its grid is too coarse to make a funnel of (estTornadoes).  Each a
+  // small cloud of its own in km -- a condensation funnel hanging from the cloud base, helical bands and ragged billows cut into it
+  // at a few metres to tens of metres, and the dust it lifts -- marched in steps a fraction of its radius, not the storm's.
+  uniform int torN;
+  uniform vec4 torA[4];                                       // x, y, the ground's z, the radius at the ground (km)
+  uniform vec4 torB[4];                                       // the cloud base's height, the radius there (km), strength 0..1, seed
+  uniform vec4 torC[4];                                       // the lean x, y (km), rope 0..1
+  uniform vec4 torD[4];                                       // how far down the funnel reaches (0: the ground), its spin (rad)
+  const vec3 DUST = vec3(0.62, 0.50, 0.37);
+  float torR(int i, float h) {                                // the funnel's radius at height h (1: the cloud base)
+    float s = torB[i].z, c = clamp(h, 0.0, 1.3);
+    float wall = smoothstep(0.72, 1.2, c);
+    return mix(torA[i].w, torB[i].y, pow(min(c, 1.0), mix(1.5, 2.2, s))) + (0.35 + 0.45 * s) * wall * wall;
+  }
+  vec2 torAxis(int i, float h) {
+    float c = clamp(h, 0.0, 1.3), sd = torB[i].w, rope = torC[i].z;
+    vec2 wob = vec2(sin(5.0 * c + sd), cos(4.1 * c + 1.7 * sd)) - vec2(sin(sd), cos(1.7 * sd));
+    return torA[i].xy + torC[i].xy * pow(c, 1.3) + wob * (0.10 * torA[i].w + 0.16 * rope) * min(1.0, 3.0 * c);
+  }
+  // extinction per km (condensation, dust) at k km; near: how far k is from the nearest funnel (km), rad: its radius there
+  vec2 torMedia(vec3 k, out float near, out float rad) {
+    vec2 s = vec2(0.0); near = 1.0e3; rad = 0.1;
+    for (int i = 0; i < torN; i++) {
+      float base = torB[i].x, z = k.z - torA[i].z, h = z / base, str = torB[i].z, rg = torA[i].w;
+      float r = torR(i, h), top = 1.3 * base;
+      vec2 d = k.xy - torAxis(i, h);
+      float R = length(d), hd = 0.08 + 0.22 * str + 0.6 * rg;   // the dust's height
+      float rd = (rg * (1.8 + 0.6 * str) + 0.05) * (1.0 + 0.5 * clamp(z / hd, 0.0, 1.0));
+      float far = max(R - max(1.45 * r, z < 1.3 * hd ? 1.7 * rd : 0.0), max(z - top, -z));
+      if (far < near) { near = far; rad = r; }
+      if (far > 0.0) continue;
+      // the noise wound round the axis: bands that climb the funnel as they turn
+      float a = torD[i].y - z / (0.55 * rg + 0.12) - 0.55 * log(R / r + 0.15), ca = cos(a), sa = sin(a);
+      float L = 2.6 * (rg + 0.35 * r) + 0.05;
+      vec3 q = vec3(ca * d.x - sa * d.y, sa * d.x + ca * d.y, 0.55 * z) / L + torB[i].w;
+      float n1 = textureLod(noiseTex, q, 0.0).r - 0.5, n2 = textureLod(noiseTex, q * 3.1 + 0.37, 0.0).r - 0.5, n3 = textureLod(noiseTex, q * 9.7 + 0.71, 0.0).g - 0.5;
+      float f = R / r + 0.85 * n1 + 0.42 * n2 + 0.16 * n3;
+      float body = smoothstep(1.06, 0.84, f) * (1.0 - smoothstep(1.0, 1.3, h + 0.5 * n1));
+      body *= smoothstep(torD[i].x - 0.10, torD[i].x + 0.03, h + 0.12 * n1);
+      s.x += body * clamp(5.5 / r, 14.0, 130.0) * (1.0 + 1.2 * n2);
+      float dz = z / hd, e = R / rd + 1.5 * n1 + 0.7 * n2 + 0.3 * n3;
+      s.y += smoothstep(1.15, 0.35, e) * (1.0 - smoothstep(0.35, 1.05, dz + 1.1 * n1 + 0.4 * n2)) * (0.45 + 0.55 * str) * clamp(4.5 / rd, 8.0, 60.0);
+    }
+    return s * density;
+  }
+  float torSun(vec3 k, vec3 dirKm, float r) {                 // the funnel's own shadow on itself: optical depth toward the sun
+    float tau = 0.0, t = 0.0, ds = 0.16 * r, a, b;
+    for (int j = 0; j < 7; j++) { t += ds; vec2 m = torMedia(k + dirKm * (t - 0.5 * ds), a, b); tau += (m.x + m.y) * ds; ds *= 1.45; }
+    return tau;
+  }
+`;
+  // the billows' noise in the 3-D view: turned off the grid's axes and mixed from three scales that never line up, or its 64^3
+  // tile shows as rows of the same dimple across an anvil
+  const CLOUD_WARP = `      vec3 kr = mat3(0.36, 0.48, -0.80, -0.80, 0.60, 0.0, 0.48, 0.64, 0.60) * k;
+      vec3 w1 = kr / (detailKm * 23.0), w2 = kr.yzx / (detailKm * 8.3) + 0.23, w3 = kr.zxy / (detailKm * 3.1) + 0.57;
+      vec3 wv = 1.15 * (vec3(texture(noiseTex, w1).rg, texture(noiseTex, w1.zxy + 0.41).r) - 0.5)
+              + 0.75 * (vec3(texture(noiseTex, w2).rg, texture(noiseTex, w2.zxy + 0.41).r) - 0.5)
+              + 0.35 * (vec3(texture(noiseTex, w3).rg, texture(noiseTex, w3.zxy + 0.41).r) - 0.5);
+`;
+  // the funnel is lit by what reaches it where it is, as the cloud base round it: dark and backlit under the storm.  Its relief is
+  // only that light a little up or down with how open each bit of its surface is
+  const TOR_LIGHT = `          float wt = (w.x + w.y) / sg;
+          if (wt > 0.01) {
+            float a, b; vec3 kd = normalize(-rd * toKm + vec3(0.0, 0.0, 0.4)), kp = p * toKm;
+            vec2 o1 = torMedia(kp + kd * 0.12 * rad, a, b), o2 = torMedia(kp + kd * 0.4 * rad, a, b);
+            float open = exp(-(0.24 * (o1.x + o1.y) + 0.36 * (o2.x + o2.y)) * rad);
+            S *= mix(1.0, 0.80 + 0.55 * open, wt);
+          }
+          S *= mix(vec3(1.0), DUST, w.y / sg);
+`;
+  const TOR_STEP = `        float near = 1.0e3, rad = 0.1; vec2 w = vec2(0.0); dt = dt0;
+        if (torN > 0) {                                         // near a tornado: steps a fraction of its radius
+          w = torMedia(p * toKm, near, rad); sg += w.x + w.y;
+          dt = min(dt0, max(0.5 * near, (quality > 0 ? 0.09 : 0.2) * rad) / kmPer);
+        }
+`;
+  // ``tors``: with the estimated tornadoes (the 3-D view's own; chase mode patches the plain one, lib.FS_CLOUD)
+  const cloudFS = tors => `#version 300 es
   precision highp float; precision highp sampler3D;
   in vec2 ndc; out vec4 frag;
   uniform sampler3D vol; uniform sampler3D noiseTex;
@@ -374,9 +453,9 @@ const Vol = (() => {
     }
     if (mode > 0 && det > 0.0) {
       // domain warp: the surface pushed in and out by about a grid cell -- towers, billows, cauliflower
-      vec3 wq = k / (detailKm * 5.0);
+${tors ? CLOUD_WARP : `      vec3 wq = k / (detailKm * 5.0);
       vec3 wv = vec3(texture(noiseTex, wq).rg, texture(noiseTex, wq.zxy + 0.41).r) - 0.5;
-      uvw += wv * texel * 2.2 * det;
+`}      uvw += wv * texel * 2.2 * det;
     }
     vec2 raw = mode == 2 && quality > 0 ? cubic(uvw) : texture(vol, uvw).rg;
     if (insN > 0) raw = nested(vec3((uvw.x - 0.5) * size.x, (uvw.y - 0.5) * size.y, uvw.z * size.z), vec4(raw, 0.0, 0.0)).rg;
@@ -429,7 +508,7 @@ const Vol = (() => {
     return c + SUN * (smoothstep(0.99955, 0.9998, s) * 8.0 + pow(s, 80.0) * 0.10);
   }
   vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
-  void main() {
+${tors ? TOR_GLSL : ''}  void main() {
     float low = smoothstep(0.02, 0.45, sunDir.z);
     SUN = mix(vec3(1.0, 0.55, 0.28) * 2.4, vec3(1.0, 0.95, 0.88) * 3.4, low);
     vec4 a = invVP * vec4(ndc, -1.0, 1.0), b = invVP * vec4(ndc, 1.0, 1.0);
@@ -485,16 +564,16 @@ const Vol = (() => {
       float dt = length(size) / (quality > 0 ? 420.0 : 260.0), kmPer = length(rd * toKm);
       float cth = dot(rd, sunDir);
       float t = tn + dt * jit;                                // jittered start: no banding, averaged away
-      for (int i = 0; i < 900; i++) {
+      ${tors ? 'float dt0 = dt; ' : ''}for (int i = 0; i < ${tors ? 1500 : 900}; i++) {
         if (t > tf || T < 0.01) break;
         vec3 p = ro + rd * t;
         vec2 s = media(p, 2);
         float sg = sig(s);
-        if (sg <= 1e-3) { t += dt * 1.8; continue; }            // empty air: longer steps
+${tors ? TOR_STEP : ''}        if (sg <= 1e-3) { t += dt * ${tors ? '(dt < dt0 ? 1.0 : 1.8)' : '1.8'}; continue; }            // empty air: longer steps
         {
           float ds = dt * kmPer;
           vec2 lt = lightAt(p, wd, kmPerW);
-          float ts = lt.x;
+${tors ? '          if (w.x + w.y > 0.05) lt.x += torSun(p * toKm, wd * toKm / kmPerW, rad);\n' : ''}          float ts = lt.x;
           // multiple scattering octaves (Wrenninge 2015): each one dimmer, less shadowed, less forward
           float L = 0.0, aa = 1.0, bb = 1.0, cc = 1.0;
           for (int o = 0; o < 3; o++) {
@@ -516,10 +595,10 @@ const Vol = (() => {
             if (length(gr) > 1e-4) {
               vec3 n = -normalize(gr);
               float lam = max(dot(n, wd), 0.0);
-              S *= mix(1.0, 0.35 + 1.1 * lam + 0.15 * max(n.z, 0.0), 0.6 * relief);
+              S *= mix(1.0, 0.35 + 1.1 * lam + 0.15 * max(n.z, 0.0), 0.6 * relief${tors ? ' * sig(s) / sg' : ''});
             }
           }
-          float fog = 1.0 - exp(-t * kmPer / hazeKm);           // the air between: hazier with distance
+${tors ? TOR_LIGHT : ''}          float fog = 1.0 - exp(-t * kmPer / hazeKm);           // the air between: hazier with distance
           S = mix(S, haze * mix(0.5, 1.0, skyv), fog);
           float al = 1.0 - exp(-sg * ds);
           col += T * al * S;
@@ -532,6 +611,8 @@ const Vol = (() => {
     c = aces(c * 0.85);
     frag = vec4(pow(c, vec3(1.0 / 2.2)), 1.0);
   }`;
+
+  const FS_CLOUD = cloudFS(false);
 
   // The cloud view's light volume: at every point of the box, the optical depth toward the sun (a long march) and
   // straight up to the sky, rendered layer by layer into a half-float 3-D texture whenever the data, the sun, the
@@ -580,7 +661,7 @@ const Vol = (() => {
     gl = $('volCanvas').getContext('webgl2', { antialias: false, preserveDrawingBuffer: true });
     if (!gl) return false;
     prog = link(FS);
-    cloudProg = link(FS_CLOUD);
+    cloudProg = link(cloudFS(true));
     if (gl.getExtension('EXT_color_buffer_float')) { lightProg = link(FS_LIGHT); lightFbo = gl.createFramebuffer(); lightTex = gl.createTexture(); }
     vao = gl.createVertexArray();
     volTex = gl.createTexture(); lutTex = gl.createTexture(); gndTex = gl.createTexture(); mapTex = gl.createTexture();
@@ -649,6 +730,7 @@ const Vol = (() => {
     if (!keepValue) s.value = isoMode() ? F.iso : F.vol;
     $('volThrV').textContent = F.fmt(+s.value);
     const c = cloudMode();
+    torControls();
     $('volBoth').parentElement.classList.toggle('hidden', !F.signed || c);
     for (const id of ['volField', 'volThrLbl']) $(id).classList.toggle('hidden', c);
     for (const id of ['volSunLbl', 'volSunHLbl', 'volReliefLbl', 'volDetailLbl', 'volRainLbl', 'volTreesLbl']) $(id).classList.toggle('hidden', !c);
@@ -740,6 +822,8 @@ const Vol = (() => {
       // the nests at their own spacing, after the box's points and its ground
       let off = data.byteOffset + header.nx * header.ny * header.nz * header.channels + (header.ground ? 2 * header.nx * header.ny : 0);
       header.insets = (header.insets || []).slice(0, 4);
+      tors = two ? estTornadoes(header, data, past ? header.t : null) : [];
+      torControls();
       header.insets.forEach((ins, i) => {
         const n = ins.nx * ins.ny * ins.nz * header.channels;
         gl.bindTexture(gl.TEXTURE_3D, insTex[i]);
@@ -778,10 +862,61 @@ const Vol = (() => {
   }
 
   function orbitEye(G) {
-    const target = [cam.px, cam.py, G.sz * 0.3];
+    const q = lookedAt();                                 // a tornado: its place in the box, a little up its funnel
+    const target = q ? [q.x * G.k, q.y * G.k, (q.z + 0.45 * q.base) * G.k * G.ex] : [cam.px, cam.py, G.sz * 0.3];
     const cp = Math.cos(cam.pitch);
     return { target, eye: [target[0] + cam.dist * cp * Math.cos(cam.yaw), target[1] + cam.dist * cp * Math.sin(cam.yaw),
                            target[2] + cam.dist * Math.sin(cam.pitch)] };
+  }
+
+  const lookedAt = () => (cam.at !== null && cloudMode() && tors.find(q => q.id === cam.at)) || null;
+
+  // the estimated tornadoes in the box at the volume's time: the tracked ones (Simulation.tornado_tracks) no grid here is
+  // fine enough to make a funnel of.  Their size from the wind, as swath.py's core radius; their height from the cloud's base
+  const RESOLVED = 150;                                    // m: a grid this fine draws its own tornado
+  function estTornadoes(header, data, t) {
+    const out = [], cx = (box[0] + box[2]) / 2, cy = (box[1] + box[3]) / 2, clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+    for (const tr of runTracks()) {
+      const P = tr.pts, end = P[P.length - 1];
+      const p = t === null || (tr.active && t > end[0]) ? (tr.active ? { x: end[1] / 1000, y: end[2] / 1000, v: end[4], ef: end[3] } : null) : trackAt(tr, t);
+      if (!p || p.x < box[0] || p.x > box[2] || p.y < box[1] || p.y > box[3]) continue;
+      const fine = Math.min(header.dx || (S.run && S.run.dx) || 1e4, ...header.insets.filter(q => p.x * 1000 > q.box[0] && p.x * 1000 < q.box[2] && p.y * 1000 > q.box[1] && p.y * 1000 < q.box[3]).map(q => q.dx));
+      if (fine <= RESOLVED) continue;
+      const now = t === null ? end[0] : t, past = P.filter(q => q[0] <= now + 1), peak = Math.max(p.v, ...past.map(q => q[4]));
+      const s = clamp((p.v - 35) / 45, 0, 1), x = p.x - cx, y = p.y - cy;
+      const rope = past.length > 3 ? clamp((0.85 * peak - p.v) / (0.3 * peak), 0, 1) * (1 - s) : 0;        // past its peak: thin and bent
+      const core = 0.055 + 0.110 * s, rg = core * (0.4 + 1.2 * s) * (1 - 0.5 * rope), base = cloudBase(header, data, x, y);
+      const a = P[0], dt = Math.max(1, end[0] - a[0]), u = (end[1] - a[1]) / dt, v = (end[2] - a[2]) / dt, sp = Math.hypot(u, v) || 1;
+      const lean = base * (0.12 + 0.5 * rope + 0.12 * (1 - s));                                       // the ground end drags behind
+      out.push({ id: tr.id, ef: p.ef, v: p.v, x, y, z: groundKm(x, y), rg, base, rt: rg * 1.7 + 0.06 + 0.1 * s, s, seed: (tr.id * 2.399) % 6.283,
+                 lx: lean * u / sp, ly: lean * v / sp, rope, down: 0.35 * clamp(1 - s / 0.12, 0, 1), spin: (now * 0.35) % 6.283 });
+    }
+    return out.sort((a, b) => b.v - a.v).slice(0, 4);
+  }
+  // the cloud base (km above the ground) over x, y km from the box's middle: the lowest level where a third of the columns within
+  // 1.5 km hold cloud (0.1 g/kg); 1 km without any
+  function cloudBase(header, data, x, y) {
+    const { nx, ny, nz } = header, w = box[2] - box[0], h = box[3] - box[1], dz = header.ztop / 1000 / nz;
+    const i0 = (x / w + 0.5) * nx, j0 = (y / h + 0.5) * ny, ri = Math.max(1, 1.5 * nx / w), rj = Math.max(1, 1.5 * ny / h), g = groundKm(x, y);
+    for (let k = 0; k < nz && k * dz < g + 3; k++) {
+      let n = 0, on = 0;
+      for (let j = Math.max(0, Math.floor(j0 - rj)); j <= Math.min(ny - 1, j0 + rj); j++) for (let i = Math.max(0, Math.floor(i0 - ri)); i <= Math.min(nx - 1, i0 + ri); i++) {
+        n++; on += data[2 * ((k * ny + j) * nx + i)] >= 81 ? 1 : 0;
+      }
+      if (n && 3 * on >= n) return Math.min(1.8, Math.max(0.45, k * dz - g));
+    }
+    return 1;
+  }
+  function bindTornadoes(u) {
+    const on = $('volTorEst').checked ? tors : [], F = [0, 1, 2, 3].map(() => new Float32Array(16));
+    on.forEach((q, i) => [[q.x, q.y, q.z, q.rg], [q.base, q.rt, q.s, q.seed], [q.lx, q.ly, q.rope, 0], [q.down, q.spin, 0, 0]].forEach((v, k) => F[k].set(v, 4 * i)));
+    gl.uniform1i(u('torN'), on.length);
+    ['torA', 'torB', 'torC', 'torD'].forEach((n, k) => gl.uniform4fv(u(n), F[k]));
+  }
+  function torControls() {                                 // the estimated tornadoes' switch and camera: cloud view, when there are any
+    const c = cloudMode() && tors.length > 0;
+    for (const id of ['volTorEstLbl', 'volTorCam']) $(id).classList.toggle('hidden', !c);
+    $('volTorCam').textContent = lookedAt() ? 'Whole storm' : 'Look at tornado';
   }
 
   // the ground's height (km above the model's zero) at x, y km from the box's middle: 0 on flat runs / outside
@@ -985,7 +1120,7 @@ const Vol = (() => {
     gl.uniform1f(u('rain'), rain);
     gl.uniform1f(u('relief'), +$('volRelief').value);
     gl.uniform3f(u('texel'), 1 / head.nx, 1 / head.ny, 1 / head.nz);
-    bindInsets(u, G);
+    bindInsets(u, G); bindTornadoes(u);
     gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_3D, noiseTex); gl.uniform1i(u('noiseTex'), 4);
     gl.uniform1f(u('detail'), +$('volDetail').value);
     gl.uniform1f(u('detailKm'), Math.max(0.05, (box[2] - box[0]) / head.nx));
@@ -1001,7 +1136,13 @@ const Vol = (() => {
     gl.uniform1i(u('hasGeo'), geo ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     $('volLegend').textContent = `Cloud view · sun in the ${COMPASS[Math.round(+$('volSun').value / 45) % 8]}, ` +
-      `${$('volSunH').value}° up · height ×${G.ex}` + camNote();
+      `${$('volSunH').value}° up · height ×${G.ex}` + torNote() + camNote();
+  }
+
+  function torNote() {
+    if (!tors.length || !$('volTorEst').checked) return '';
+    const q = lookedAt() || tors[0];
+    return `  ·  tornado #${q.id} estimated: EF${q.ef}, ${Math.round(q.v * 2.23694)} mph, funnel ${Math.round(2000 * q.rg)} m wide`;
   }
 
   function camNote() {
@@ -1174,7 +1315,7 @@ const Vol = (() => {
     try {
       if (!initGL()) { $('volStatus').textContent = 'This browser has no WebGL2: the 3-D view needs it.'; return; }
     } catch (e) { $('volStatus').textContent = 'WebGL error: ' + e.message; return; }
-    cam.px = 0; cam.py = 0;
+    cam.px = 0; cam.py = 0; cam.at = null; tors = [];
     if (cam.mode !== 'orbit') { cam.mode = 'orbit'; $('volCam').value = 'orbit'; cam.fp = null; }
     $('volWin').dataset.cam = 'orbit';
     head = null; setSlider(false); draw();
@@ -1296,10 +1437,10 @@ const Vol = (() => {
     if (t < p[0][0] - 1 || t > p[p.length - 1][0] + 1) return null;
     for (let i = 1; i < p.length; i++) if (p[i][0] >= t) {
       const a = p[i - 1], b = p[i], f = b[0] > a[0] ? Math.max(0, (t - a[0]) / (b[0] - a[0])) : 0;
-      return { x: (a[1] + f * (b[1] - a[1])) / 1000, y: (a[2] + f * (b[2] - a[2])) / 1000, ef: Math.max(f < 0.5 ? a[3] : b[3], 0) };
+      return { x: (a[1] + f * (b[1] - a[1])) / 1000, y: (a[2] + f * (b[2] - a[2])) / 1000, ef: Math.max(f < 0.5 ? a[3] : b[3], 0), v: a[4] + f * (b[4] - a[4]) };
     }
     const q = p[p.length - 1];
-    return { x: q[1] / 1000, y: q[2] / 1000, ef: Math.max(q[3], 0) };
+    return { x: q[1] / 1000, y: q[2] / 1000, ef: Math.max(q[3], 0), v: q[4] };
   }
   function trackGuess(tr, t) {                     // off its ends: carried along the track's mean motion
     const p = tr.pts, a = p[0], b = p[p.length - 1], dt = Math.max(1, b[0] - a[0]);
@@ -1702,13 +1843,19 @@ const Vol = (() => {
         // the eye's view: true heights from low down, like a photo from the ground; back to stretched for radar
         $('volEx').value = c ? 1 : 3;
         $('volOpa').value = 0.5;
-        Object.assign(cam, c ? { pitch: 0.07, dist: 1.25 } : { pitch: 0.38, dist: 3.6 });
+        Object.assign(cam, c ? CAM_CLOUD : CAM_RADAR, { at: null });
       }
       setSlider(false);
       if (c !== was) load(true); else draw();
     };
     $('volThr').oninput = () => { setSlider(true); draw(); };
-    for (const id of ['volOpa', 'volEx', 'volBoth', 'volSun', 'volSunH', 'volRelief', 'volTrack', 'volPaths', 'volDetail', 'volRain', 'volTrees']) $(id).oninput = draw;
+    for (const id of ['volOpa', 'volEx', 'volBoth', 'volSun', 'volSunH', 'volRelief', 'volTrack', 'volPaths', 'volDetail', 'volRain', 'volTrees', 'volTorEst']) $(id).oninput = draw;
+    $('volTorCam').onclick = () => {
+      if (cam.mode !== 'orbit') setCamMode('orbit');
+      if (lookedAt()) Object.assign(cam, CAM0);
+      else { const q = tors[0], km = 3.2 * q.base + 6 * q.rg; Object.assign(cam, { at: q.id, pitch: 0.05, dist: km * geometry().k }); }
+      torControls(); draw();
+    };
     $('volCam').onchange = () => setCamMode($('volCam').value);
     $('volT').oninput = () => { stopPlay(); goTime(+$('volT').value, false); };
     $('volPlay').onclick = play;
@@ -1726,10 +1873,10 @@ const Vol = (() => {
     $('volTop').onchange = () => load(true);
     $('volRefresh').onclick = () => load(true);
     $('volReset').onclick = () => {
-      const first = tor ? 'pp' : 'dbz', reload = want() !== first;
-      $('volField').value = first; $('volMode').value = 'iso'; lastMode = 'iso';
+      const reload = !cloudMode();
+      $('volField').value = tor ? 'pp' : 'dbz'; $('volMode').value = 'cloud'; lastMode = 'cloud'; $('volTorEst').checked = true;
       $('volRelief').value = 0.6;
-      $('volOpa').value = 0.5; $('volEx').value = 3; $('volSun').value = 235; $('volSunH').value = 30;
+      $('volOpa').value = 0.5; $('volEx').value = 1; $('volSun').value = 235; $('volSunH').value = 30;
       $('volBoth').checked = false; $('volDetail').value = 0.7; $('volRain').value = 1;
       Object.assign(cam, CAM0); cam.fp = null; $('volCam').value = 'orbit'; $('volWin').dataset.cam = 'orbit';
       if (replayT !== null) { stopPlay(); replayT = null; followMap = false; $('volLive').checked = true; refreshTimes(); return load(true); }
@@ -1748,10 +1895,11 @@ const Vol = (() => {
                                      fy: cam.fp ? cam.fp.yaw : 0, fp: cam.fp ? cam.fp.pitch : 0 });
     const zoom = f => {                                   // f > 1: closer (orbit) or faster (free / ground)
       if (cam.mode !== 'orbit') cam.speed = Math.min(50, Math.max(0.01, cam.speed * f));
-      else cam.dist = Math.min(12, Math.max(0.4, cam.dist / f));
+      else cam.dist = Math.min(12, Math.max(lookedAt() ? 0.01 : 0.4, cam.dist / f));
     };
     const pan = (d, dx, dy) => {
       const s = 0.0025 * cam.dist, c = Math.cos(cam.yaw), sn = Math.sin(cam.yaw);
+      if (lookedAt()) { const G = geometry(), q = lookedAt(); d.px = q.x * G.k; d.py = q.y * G.k; cam.at = null; torControls(); }   // off the tornado
       cam.px = d.px + (dx * sn - dy * c) * s;
       cam.py = d.py + (-dx * c - dy * sn) * s;
     };
