@@ -103,6 +103,14 @@ class LoopTests(unittest.TestCase):
         self.assertFalse((a[40:, :236] == a[40:, 244:480]).all())
         self.assertEqual(len(self.make(("BR", "BV"), frames_only=True, turns=True)), 2 * N)
 
+    def test_a_1990s_radar_whose_doppler_gates_start_behind_it(self):
+        def legacy(data, top=99.0, moments=None):
+            v = volume(data, top, moments)
+            v["sweeps"][1]["gates"] = {"REF": (0, 250), "VEL": (-375, 250)}
+            return v
+        with patch.object(loops.level2, "read_volume", legacy):
+            self.assertEqual(len(self.make(("BR", "BV"), frames_only=True)), N)
+
     def test_no_storm_there_and_too_long_a_gif_say_so(self):
         with self.assertRaisesRegex(ValueError, "no storm"):
             self.make(follow="storm", at=0.0, box={"cx": 200.0, "cy": -150.0, "w": 100.0})

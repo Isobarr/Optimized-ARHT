@@ -330,7 +330,7 @@ class _Map:
             d = ImageDraw.Draw(im)
             ox, oy = px - W // 2, py - H // 2
             sx, sy = (float(np.ravel(q)[0]) / s for q in self.proj.fwd(np.array([site[0]]), np.array([site[1]])))
-            sx, sy, r = sx - ox, -sy - oy, blind / s
+            sx, sy, r = sx - ox, -sy - oy, max(blind, 0.0) / s       # a 1990s radar's Doppler gates start at -375 m
             d.ellipse([sx - r, sy - r, sx + r, sy + r], fill=(*BG, 255))
             lo, hi = np.array([(ox - 50) * s, -(oy + H + 50) * s]), np.array([(ox + W + 50) * s, -(oy - 50) * s])
             for a, amin, amax, col, wd in self.lines:
